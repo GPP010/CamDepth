@@ -28,18 +28,18 @@ find_python() {
 if [[ ! -x "$PYTHON_BIN" ]]; then
   BASE_PYTHON="$(find_python || true)"
   if [[ -z "$BASE_PYTHON" ]]; then
-    echo "Error: no se encontró Python 3.10+ instalado en el sistema." >&2
+    echo "Error: Python 3.10+ was not found on this system." >&2
     exit 1
   fi
-  echo "Creando entorno virtual (.venv) con $BASE_PYTHON..."
+  echo "Creating virtual environment (.venv) with $BASE_PYTHON..."
   "$BASE_PYTHON" -m venv "$VENV_DIR"
   "$PYTHON_BIN" -m pip install --upgrade pip
   "$PYTHON_BIN" -m pip install -r "$SCRIPT_DIR/requirements.txt"
 fi
 
-# Permite fallback limpio en macOS Apple Silicon si alguna op experimental no está en Metal.
+# Enable clean CPU fallback on macOS Apple Silicon for any unsupported Metal op.
 export PYTORCH_ENABLE_MPS_FALLBACK=1
-# Evita sobre-suscripción de hilos OpenMP/BLAS en sistemas multi-núcleo.
+# Prevent OpenMP/BLAS thread oversubscription on multi-core machines.
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 
 exec "$PYTHON_BIN" "$SCRIPT_DIR/main.py" "$@"

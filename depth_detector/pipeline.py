@@ -37,7 +37,7 @@ class LatestFrameGrabber:
             if not ok or frame is None:
                 failures += 1
                 if failures > 40:
-                    self._error = RuntimeError("Se perdió la señal de la cámara.")
+                    self._error = RuntimeError("Camera signal lost.")
                     self._new_frame.set()
                     break
                 time.sleep(0.01)

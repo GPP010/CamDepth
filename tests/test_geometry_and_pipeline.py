@@ -1,4 +1,4 @@
-"""Tests for 3D geometry, virtual radar, depth effects, calibration store, and async pipeline."""
+"""Tests for 3D tracking, virtual radar, depth effects, calibration store, and async pipeline."""
 
 from __future__ import annotations
 
@@ -8,28 +8,28 @@ import time
 import numpy as np
 import pytest
 
-from depth_detector.estimator import DepthResult
-from depth_detector.geometry import (
-    CalibrationStore,
-    NearestObjectTracker,
-    distance_3d,
-    find_nearest_point,
-    pixel_to_3d,
+from depth_detector.calibration import CalibrationStore
+from depth_detector.effects import (
     render_depth_bokeh,
     render_iso_contours,
     render_lidar_radar,
 )
+from depth_detector.estimator import DepthResult
 from depth_detector.pipeline import AsyncDepthWorker, LatestFrameGrabber
+from depth_detector.tracker import (
+    NearestObjectTracker,
+    distance_3d,
+    find_nearest_point,
+    pixel_to_3d,
+)
 
 
 def test_pixel_to_3d_and_distance_3d() -> None:
-    # Center pixel at Z=2.0 m should be at (0, 0, 2.0)
     center = pixel_to_3d(320, 240, 2.0, frame_width=640, frame_height=480, hfov_deg=90.0)
     assert center.x == pytest.approx(0.0, abs=1e-6)
     assert center.y == pytest.approx(0.0, abs=1e-6)
     assert center.z == pytest.approx(2.0)
 
-    # With 90 deg HFOV, right edge (u=640) at Z=2.0 m is at X=+2.0 m
     right_edge = pixel_to_3d(640, 240, 2.0, frame_width=640, frame_height=480, hfov_deg=90.0)
     assert right_edge.x == pytest.approx(2.0, abs=1e-4)
     assert distance_3d(center, right_edge) == pytest.approx(2.0, abs=1e-4)
@@ -38,22 +38,20 @@ def test_pixel_to_3d_and_distance_3d() -> None:
 def test_find_nearest_point_metric_and_relative() -> None:
     metric_map = np.full((240, 320), 4.0, dtype=np.float32)
     metric_map[100:140, 210:260] = 0.75
-    # Add a single-pixel glare spike that must be ignored by median + area filtering.
-    metric_map[30, 40] = 0.12
+    metric_map[30, 40] = 0.12  # single-pixel glare spike ignored by median + area filtering
     nearest = find_nearest_point(metric_map, is_metric=True, hfov_deg=65.0)
     assert 205 <= nearest.x <= 265
     assert 95 <= nearest.y <= 145
     assert nearest.depth_z == pytest.approx(0.75, abs=0.05)
-    # Object is off to the right, so 3D radial distance > axial Z and bearing > 0.
     assert nearest.distance > nearest.depth_z
     assert nearest.bearing_deg > 5.0
-    assert "DER" in nearest.direction_label
+    assert "RIGHT" in nearest.direction_label
     assert nearest.width_m > 0.05
     assert nearest.height_m > 0.05
     assert nearest.bbox[2] >= 30 and nearest.bbox[3] >= 25
 
     rel_map = np.full((240, 320), 10.0, dtype=np.float32)
-    rel_map[40:80, 80:120] = 95.0  # higher disparity = closer
+    rel_map[40:80, 80:120] = 95.0
     nearest_rel = find_nearest_point(rel_map, is_metric=False)
     assert 75 <= nearest_rel.x <= 125
     assert 35 <= nearest_rel.y <= 85
@@ -61,9 +59,7 @@ def test_find_nearest_point_metric_and_relative() -> None:
 
 def test_find_nearest_ignores_bottom_desk_region() -> None:
     depth = np.full((240, 320), 3.0, dtype=np.float32)
-    # Desk/keyboard occupying bottom 18% of frame at 0.35 m
     depth[198:240, :] = 0.35
-    # Real object in center at 1.10 m
     depth[80:140, 120:200] = 1.10
 
     without_filter = find_nearest_point(depth, is_metric=True, ignore_bottom_ratio=0.05)

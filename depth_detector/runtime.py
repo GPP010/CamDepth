@@ -54,11 +54,11 @@ def select_device(preferred: Optional[str] = None) -> torch.device:
     if preferred and preferred.lower() != "auto":
         name = preferred.lower()
         if name == "cuda" and not torch.cuda.is_available():
-            raise RuntimeError("CUDA no está disponible en este sistema.")
+            raise RuntimeError("CUDA is not available on this system.")
         if name == "mps" and not torch.backends.mps.is_available():
-            raise RuntimeError("MPS no está disponible en este sistema.")
+            raise RuntimeError("MPS is not available on this system.")
         if name == "xpu" and not _has_xpu():
-            raise RuntimeError("Intel XPU no está disponible en este sistema.")
+            raise RuntimeError("Intel XPU is not available on this system.")
         return torch.device(name)
 
     if torch.cuda.is_available():
@@ -82,7 +82,7 @@ def _select_dtype(device: torch.device, precision: str = "auto") -> torch.dtype:
     if mode == "bf16":
         return torch.bfloat16
     if mode != "auto":
-        raise ValueError(f"Precisión no válida: {precision!r}. Usa auto, fp16, bf16 o fp32.")
+        raise ValueError(f"Invalid precision: {precision!r}. Use auto, fp16, bf16, or fp32.")
 
     # Auto precision tuning per architecture.
     if device.type == "cuda":

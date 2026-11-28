@@ -9,7 +9,6 @@ import numpy as np
 import pytest
 
 from depth_detector.estimator import MonocularDepthEstimator
-from depth_detector.geometry import find_nearest_point
 from depth_detector.math_core import (
     CameraIntrinsics,
     ConstantVelocityKalman1D,
@@ -20,6 +19,7 @@ from depth_detector.math_core import (
     fast_guided_filter,
     robust_sample_depth,
 )
+from depth_detector.tracker import find_nearest_point
 
 
 def test_fast_guided_filter_snaps_blurred_depth_to_rgb_edge() -> None:

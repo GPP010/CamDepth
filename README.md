@@ -1,105 +1,98 @@
-# Detector de Profundidad 3D por Cámara (sin LiDAR)
+# Monocular 3D Depth Detector (Camera-Only, No LiDAR)
 
-Aplicación ultra-optimizada de visión por computador que estima la profundidad y distancias 3D en tiempo real usando **únicamente una cámara RGB normal** (webcam, imagen o video), sin sensor LiDAR ni cámara estéreo.
+High-performance real-time 3D monocular depth estimation using **only a standard RGB camera** (webcam, image, or video) — no LiDAR or stereo sensor required.
 
-Impulsada por **Depth Anything V2 Metric**, auto-ajustada automáticamente para cualquier arquitectura: **Apple Silicon (MPS FP16)**, **NVIDIA/AMD GPU (CUDA BF16/FP16 + TF32)**, **Intel XPU** y **CPU (x86_64 / ARM64)**.
+Powered by **Depth Anything V2 Metric**, auto-tuned across **Apple Silicon (MPS FP16)**, **NVIDIA/AMD GPUs (CUDA BF16/FP16 + TF32)**, **Intel XPU**, and **CPU (x86_64 / ARM64)**.
 
-## Optimizaciones de rendimiento
+## Performance Optimizations
 
-- **Auto-ajuste por arquitectura** ([runtime.py](depth_detector/runtime.py)): detecta tu GPU/CPU, selecciona la precisión óptima (`FP16`/`BF16`/`FP32`), configura hilos y resolución interna recomendada automáticamente (`518 px` en CUDA, `392 px` en MPS, `280 px` en CPU).
-- **Preprocesado SIMD sin PIL**: redimensionado OpenCV + normalización directa en tensor sobre la GPU (~35-50% más rápido que el pipeline estándar).
-- **Pipeline asíncrono multi-hilo** ([pipeline.py](depth_detector/pipeline.py)): captura de cámara sin buffer acumulado (`LatestFrameGrabber`) + inferencia en segundo plano (`AsyncDepthWorker`), manteniendo la interfaz y el ratón fluidos incluso en CPUs modestas.
-- **Estabilizador temporal adaptativo**: suaviza el parpadeo en fondos estáticos pero reacciona al instante cuando un objeto se mueve (sin estelas/"ghosting").
-- **Precalentamiento de kernels (`warmup`)**: elimina el tirón del primer frame.
+- **Cross-architecture auto-tuning** ([runtime.py](depth_detector/runtime.py)): detects GPU/CPU hardware, selects optimal precision (`FP16` / `BF16` / `FP32`), tunes CPU thread counts, and sets recommended inference resolution (`518 px` on CUDA, `392 px` on MPS, `280 px` on CPU).
+- **Zero-PIL SIMD preprocessing** ([estimator.py](depth_detector/estimator.py)): OpenCV resize + direct device tensor normalization (~35–50% faster than standard `PIL` + `AutoImageProcessor` loops).
+- **Multi-threaded async pipeline** ([pipeline.py](depth_detector/pipeline.py)): `LatestFrameGrabber` continuously drains camera buffers (zero lag) while `AsyncDepthWorker` runs depth inference asynchronously.
+- **Motion-aware temporal stabilization**: suppresses static background flicker while snapping immediately on moving objects (zero ghosting).
+- **Kernel warmup**: eliminates first-frame shader compilation stutter.
 
-## Núcleo matemático de precisión ([math_core.py](depth_detector/math_core.py))
+## Mathematical Precision Core ([math_core.py](depth_detector/math_core.py))
 
-- **Filtro Guiado RGB $O(N)$** (`F`, He et al.): alinea los bordes del mapa de profundidad a los contornos reales de la cámara RGB para eliminar el sangrado de bordes al reescalar (~31.5 FPS en MPS con filtro activo).
-- **Filtro de Kalman de Velocidad Constante (`[z, v]`)**: rastrea el objeto más cercano sin retardo de fase, con **gating de Mahalanobis** contra fallos de 1 frame, varianza adaptativa ($\sigma_z \propto Z^2$) e **incertidumbre estadística en vivo (`± cm`)**.
-- **Eliminación de plano de soporte por RANSAC 3D + SVD** (`G` o `--filter-plane`): ajusta el plano real de la mesa o el suelo ($\mathbf{n}\cdot \mathbf{P} + d = 0$) en 3D y lo descarta **preservando intactos los objetos colocados encima**.
-- **Calibración métrica afín e inversa por Huber-IRLS** (`--calibrate-samples`): ajusta automáticamente $z_{\text{real}} = a z_{\text{raw}} + b$ o $z_{\text{real}} = \frac{z_{\text{raw}}}{\alpha + \beta z_{\text{raw}}}$ de forma robusta a errores humanos, reportando `RMSE` en cm y $R^2$.
-- **Estimación local MAD + Gaussiana y propagación Jacobiana de error**: rechaza píxeles atípicos con `2.5 × MAD` y propaga exactamente la incertidumbre $\pm \sigma_D$ en la regla 3D punto a punto.
-- **Ultra-precisión TTA por espejo horizontal** (`U` o `--tta`): promedia el frame original y su espejo en un único batch en GPU para reducir la asimetría espacial del ViT.
+- **$O(N)$ RGB Guided Filter** (`F`, He et al.): aligns upsampled depth discontinuities to crisp RGB object edges (~31.5 FPS on Apple Silicon MPS with Guided Filter enabled).
+- **Constant-Velocity Kalman Filter (`[z, v]`)**: tracks the nearest object with zero phase lag, **Mahalanobis innovation gating** against 1-frame glitches, quadratic projective noise scaling ($\sigma_z \propto Z^2$), and live uncertainty (`± cm`).
+- **3D RANSAC + SVD Support-Plane Removal** (`G` or `--filter-plane`): fits the dominant desk/floor plane ($\mathbf{n}\cdot\mathbf{P}+d=0$) in 3D and excludes it while preserving objects resting on top.
+- **Huber-IRLS Affine & Inverse-Depth Calibration** (`--calibrate-samples`): robustly fits $z_{\text{real}} = a z_{\text{raw}} + b$ or $z_{\text{real}} = \frac{z_{\text{raw}}}{\alpha + \beta z_{\text{raw}}}$ from known distances, reporting `RMSE` (cm) and $R^2$.
+- **MAD + Gaussian Sampling & Jacobian Error Propagation**: rejects pixel outliers via $2.5\times\text{MAD}$ and propagates $\pm \sigma_D$ analytically on point-to-point 3D ruler segments.
+- **Horizontal-Flip Test-Time Augmentation** (`U` or `--tta`): batches `[frame, flip(frame)]` to reduce ViT spatial variance.
 
-## Funcionalidades principales
+## Features
 
-- **Radar 2D Virtual estilo LiDAR** (`T`): vista cenital en tiempo real con anillos de distancia (`1m`, `2m`, `3m`, `4m`) y distancia mínima por sectores Izquierda / Centro / Derecha.
-- **Regla 3D punto a punto con `± cm`** (`D` + clic): haz clic en 2 o más puntos para medir la distancia aproximada en el espacio 3D (`m` / `cm`) con incertidumbre propagada.
-- **Medición inteligente del objeto más cercano** (`N` / `G`): segmenta el objeto físico más próximo, calcula su **distancia 3D real a la lente** ($\sqrt{X^2+Y^2+Z^2}$) con incertidumbre `± cm`, profundidad `Z`, tamaño aproximado (`cm`), dirección (`IZQ/CENTRO/DER`), **velocidad de acercamiento (`m/s`) y tiempo estimado de impacto (`TTC`)**.
-- **Alerta de proximidad** (`A`) basada en el rastreador Kalman del objeto más cercano.
-- **5 modos de vista** (`1`–`5`):
-  1. Dividida (`RGB | Profundidad`)
-  2. Solo mapa de profundidad
-  3. Superposición RGB + Profundidad
-  4. **Curvas de nivel cada 0.5 m** (topografía 3D sobre el video real)
-  5. **Bokeh 3D en tiempo real** (modo Retrato por profundidad sin LiDAR)
-- **Resolución IA ajustable en vivo** (`+` / `-`): cambia entre `224`, `280`, `336`, `392`, `448` y `518 px` sin reiniciar.
-- **Calibración persistente por cámara** (`[` / `]` escala, `,` / `.` offset y `K` para guardar en `.depth_calibration.json`).
-- **Capturas con datos crudos** (`S` guarda `.png` + matriz `.npy` de profundidad) y **grabación de video MP4** (`V`).
+- **2D Virtual LiDAR Radar** (`T`): top-down range map with distance rings (`1m`–`4m`) and Left / Center / Right sector clearance.
+- **Point-to-Point 3D Ruler** (`D` + click): click 2+ points to measure approximate 3D Euclidean distance with propagated `± cm` uncertainty.
+- **Nearest-Object Tracker** (`N` / `G`): isolates the closest coherent object, displays 3D range to the lens ($\sqrt{X^2+Y^2+Z^2}$), axial `Z`, approximate size (`cm`), horizontal bearing, approach speed (`m/s`), and time-to-collision (`TTC`).
+- **Proximity Alert** (`A`): triggers when the Kalman-tracked nearest object enters `--alert-distance`.
+- **5 View Modes** (`1`–`5`): Split (`RGB | Depth`), Depth Only, Blended Overlay, Topographic `0.5m` Contours, and Real-Time 3D Bokeh.
+- **Live AI Resolution Switching** (`+` / `-`): cycle `224`–`518 px` without restarting.
+- **Persistent Camera Calibration** (`[` / `]` scale, `,` / `.` offset, `K` to save to `.depth_calibration.json`).
+- **Snapshots & Video Recording**: `S` saves PNG + raw `.npy` depth matrix; `V` records MP4 video to `captures/`.
 
-## Uso rápido
+## Quick Start
 
 ```bash
-# Ejecutar en modo webcam en tiempo real (auto-detecta GPU/CPU y crea .venv si falta)
 ./start.sh
 ```
 
-### Comandos útiles
+`start.sh` automatically creates `.venv` and installs `requirements.txt` on first run, then forwards any CLI flags to `main.py`.
+
+### Useful Commands
 
 ```bash
-# Medir velocidad real (FPS y ms) en tu máquina
+# Benchmark FPS and latency across resolutions on your hardware
 ./start.sh --benchmark
 
-# Ver presets de modelos disponibles
+# List available model presets
 ./start.sh --list-models
 
-# Usar modelo métrico de exteriores
+# Use outdoor metric model
 ./start.sh --model outdoor
 
-# Forzar precisión o resolución específica
-./start.sh --precision fp16 --inference-size 518
-
-# Calibrar tu cámara con 2 o más distancias reales conocidas (ajusta a*z + b o inversa con Huber-IRLS)
+# Fit & save Huber-IRLS calibration from known distances ("measured:actual")
 ./start.sh --calibrate-samples "0.60:0.50,1.25:1.05,2.40:2.05"
 
-# Modo máxima precisión: TTA horizontal + resolución 518 px + filtro de plano 3D RANSAC
+# Maximum precision mode (TTA + 518 px + 3D RANSAC plane filter)
 ./start.sh --tta --inference-size 518 --filter-plane
 
-# Procesar una imagen (ventana interactiva o guardado directo)
-./start.sh --image foto.jpg
-./start.sh --image foto.jpg --output resultado.png
+# Process a static image (interactive window or headless output)
+./start.sh --image photo.jpg
+./start.sh --image photo.jpg --output result.png
 
-# Procesar un archivo de video
+# Process a video file
 ./start.sh --video video.mp4
 ```
 
-## Controles en la ventana
+## Window Controls
 
-| Tecla / Acción | Función |
+| Key / Action | Function |
 | --- | --- |
-| **Clic izquierdo** | Fija marcador de distancia (2+ puntos trazan regla 3D) |
-| **Mover ratón** | Muestra la distancia bajo el cursor en vivo |
-| **Clic derecho** o `C` | Borra todos los marcadores |
-| `1` – `5` | Cambia vista: Dividida / Profundidad / Overlay / Curvas 0.5m / Bokeh 3D |
-| `T` | Activa / oculta el Radar 2D Virtual estilo LiDAR |
-| `N` | Activa / oculta el rastreador Kalman y tarjeta del objeto más cercano (`± cm`) |
-| `G` | Activa / desactiva el filtro de plano 3D RANSAC (ignora mesa/suelo preservando objetos encima) |
-| `F` | Activa / desactiva el Filtro Guiado RGB de preservación de bordes |
-| `U` | Activa / desactiva Ultra-precisión TTA (ensamble con espejo horizontal) |
-| `D` | Activa / desactiva la regla de distancia 3D con incertidumbre propagada |
-| `A` | Activa / desactiva la alerta de proximidad (`--alert-distance`) |
-| `+` / `-` | Sube o baja la resolución interna de IA en tiempo real |
-| `M` | Cambia la paleta de color (`TURBO`, `INFERNO`, `MAGMA`, `PLASMA`, `VIRIDIS`) |
-| `[` / `]` / `,` / `.` / `R` / `K` | Ajusta escala `a` / offset `b` / Reinicia / Guarda calibración |
-| `Espacio` | Pausa / reanuda |
-| `S` | Guarda captura PNG + mapa de profundidad crudo `.npy` en `captures/` |
-| `V` | Inicia / detiene grabación de video MP4 en `captures/` |
-| `H` | Muestra / oculta el panel de ayuda |
-| `Q` o `Esc` | Salir |
+| **Left click** | Place measurement pin (2+ pins draw 3D ruler) |
+| **Mouse move** | Live depth readout under cursor |
+| **Right click** or `C` | Clear all pins |
+| `1` – `5` | View mode: Split / Depth / Overlay / Contours 0.5m / 3D Bokeh |
+| `T` | Toggle 2D Virtual LiDAR Radar |
+| `N` | Toggle Nearest-Object Tracker & telemetry card |
+| `G` | Toggle 3D RANSAC desk/floor plane filter |
+| `F` | Toggle RGB edge-preserving Guided Filter |
+| `U` | Toggle horizontal-flip TTA |
+| `D` | Toggle 3D ruler between pins |
+| `A` | Toggle proximity alert (`--alert-distance`) |
+| `+` / `-` | Increase / decrease AI inference resolution live |
+| `M` | Cycle colormap (`TURBO`, `INFERNO`, `MAGMA`, `PLASMA`, `VIRIDIS`) |
+| `[` / `]` / `,` / `.` / `R` / `K` | Adjust scale / offset / Reset / Save calibration |
+| `Space` | Pause / resume |
+| `S` | Save PNG snapshot + raw `.npy` depth array to `captures/` |
+| `V` | Start / stop MP4 video recording to `captures/` |
+| `H` | Toggle help overlay |
+| `Q` or `Esc` | Quit |
 
-## Permisos de cámara en macOS
+## macOS Camera Permissions
 
-Si aparece un error al abrir la cámara `0`, habilita el permiso en **Ajustes del Sistema → Privacidad y seguridad → Cámara** para tu terminal o IDE.
+If opening camera `0` fails on macOS, enable Camera access for your terminal or IDE in **System Settings -> Privacy & Security -> Camera**.
 
 ## Tests
 
@@ -107,27 +100,31 @@ Si aparece un error al abrir la cámara `0`, habilita el permiso en **Ajustes de
 .venv/bin/pytest -v
 ```
 
-## Estructura del proyecto
+## Project Structure
 
 ```text
 .
 ├── depth_detector/
-│   ├── __init__.py
-│   ├── camera_app.py   # Visor OpenCV interactivo, HUD y modos de vista
-│   ├── estimator.py    # Inferencia Depth Anything V2 + preprocesado SIMD
-│   ├── geometry.py     # Radar 2D virtual, rastreador del objeto más cercano y efectos 3D
-│   ├── math_core.py    # Filtro Guiado, Kalman 1D, RANSAC 3D+SVD, Huber-IRLS y propagación de error
-│   ├── pipeline.py     # Captura asíncrona sin lag e inferencia en segundo plano
-│   └── runtime.py      # Detección de arquitectura (CUDA / MPS / XPU / CPU) y ajuste automático
-├── tests/              # Suite de pruebas unitarias, matemáticas y de integración
-├── .github/workflows/  # CI automática con GitHub Actions
-├── main.py             # CLI principal
-├── start.sh            # Lanzador automático (crea .venv e instala dependencias si faltan)
-├── pyproject.toml      # Metadatos del proyecto y configuración de pytest
-├── requirements.txt    # Dependencias Python
-└── LICENSE             # Licencia MIT
+│   ├── __init__.py       # Public package exports
+│   ├── app.py            # Input controller, capture loop, and static image runner
+│   ├── calibration.py    # JSON persistence for per-camera calibration
+│   ├── config.py         # Model presets, colormaps, and UI constants
+│   ├── effects.py        # 2D virtual LiDAR radar, iso-depth contours, and 3D bokeh
+│   ├── estimator.py      # Depth Anything V2 inference, SIMD preprocessing, and benchmark
+│   ├── math_core.py      # Guided Filter, Kalman 1D, RANSAC 3D+SVD, Huber-IRLS, MAD, intrinsics
+│   ├── pipeline.py       # Zero-lag threaded frame grabber and async inference worker
+│   ├── rendering.py      # HUD, telemetry cards, target brackets, and composite frame renderer
+│   ├── runtime.py        # Cross-architecture hardware detection (CUDA / MPS / XPU / CPU)
+│   └── tracker.py        # Nearest-object segmentation and Kalman-stabilized 3D tracker
+├── tests/                # Unit, math, and integration test suites
+├── .github/workflows/    # GitHub Actions CI
+├── main.py               # CLI entrypoint
+├── start.sh              # Portable launcher script
+├── pyproject.toml        # Package metadata and pytest configuration
+├── requirements.txt      # Python dependencies
+└── LICENSE               # MIT License
 ```
 
-## Licencia
+## License
 
-Distribuido bajo la licencia [MIT](LICENSE).
+Licensed under the [MIT License](LICENSE).

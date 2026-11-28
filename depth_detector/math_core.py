@@ -307,7 +307,7 @@ class MetricCalibrator:
     def add_sample_and_fit(self, raw_depth: float, real_depth: float) -> None:
         """Add a `(raw_depth, real_depth)` measurement pair and refit optimally."""
         if raw_depth <= 0.01 or real_depth <= 0.01:
-            raise ValueError("Las distancias de calibración deben ser positivas.")
+            raise ValueError("Calibration distances must be positive.")
         self.samples.append((float(raw_depth), float(real_depth)))
         self.fit_from_samples(self.samples)
 

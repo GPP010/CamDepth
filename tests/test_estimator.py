@@ -1,4 +1,4 @@
-"""Unit and integration tests for monocular depth estimation and runtime tuning."""
+"""Unit and integration tests for monocular depth estimation, runtime, and rendering."""
 
 from __future__ import annotations
 
@@ -7,13 +7,8 @@ import numpy as np
 import pytest
 import torch
 
-from depth_detector.camera_app import (
-    HUD_HEIGHT,
-    LEGEND_WIDTH,
-    ViewerState,
-    map_display_to_image,
-    render_composite_frame,
-)
+from depth_detector.app import map_display_to_image
+from depth_detector.config import HUD_HEIGHT, LEGEND_WIDTH
 from depth_detector.estimator import (
     DepthResult,
     DynamicRangeTracker,
@@ -22,6 +17,7 @@ from depth_detector.estimator import (
     colorize_depth,
     sample_region_depth,
 )
+from depth_detector.rendering import ViewerState, render_composite_frame
 from depth_detector.runtime import configure_runtime
 
 
@@ -43,9 +39,7 @@ def test_adaptive_temporal_smooth_reduces_jitter_but_tracks_fast_motion() -> Non
     curr[0:8, 0:8] = 0.8  # sudden fast moving object (60% change)
 
     smoothed = adaptive_temporal_smooth(curr, prev, base_alpha=0.2)
-    # Static region should remain strongly smoothed near 2.004
     assert smoothed[20, 20] == pytest.approx(2.004, abs=1e-3)
-    # Fast-moving region should snap immediately to 0.8 (zero ghosting)
     assert smoothed[4, 4] == pytest.approx(0.8, abs=1e-3)
 
 
@@ -115,13 +109,11 @@ def test_render_composite_frame_all_view_modes() -> None:
         recording=True,
     )
 
-    # Mode 0: split
     canvas = render_composite_frame(
         frame, result, state, fps=35.0, device_badge="MPS FP16", calibration_scale=1.0, now=1.0, cam_fps=30.0
     )
     assert canvas.shape == (240 + HUD_HEIGHT, 320 * 2 + LEGEND_WIDTH, 3)
 
-    # Modes 1..4: depth, overlay, contours, bokeh
     for mode_idx in (1, 2, 3, 4):
         state.view_mode_idx = mode_idx
         state.show_help = mode_idx == 4

@@ -11,6 +11,7 @@ import numpy as np
 import torch
 from transformers import AutoImageProcessor, AutoModelForDepthEstimation
 
+from depth_detector.config import COLORMAPS, MODEL_PRESETS, ModelPreset
 from depth_detector.math_core import (
     DepthSample,
     MetricCalibrator,
@@ -24,52 +25,6 @@ from depth_detector.runtime import (
     select_device,
     synchronize_device,
 )
-
-
-@dataclass(frozen=True)
-class ModelPreset:
-    """Configuration for a pretrained monocular depth model."""
-
-    key: str
-    model_id: str
-    is_metric: bool
-    description: str
-
-
-MODEL_PRESETS: dict[str, ModelPreset] = {
-    "indoor": ModelPreset(
-        key="indoor",
-        model_id="depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf",
-        is_metric=True,
-        description="Profundidad métrica en interiores (metros, rápido - Small)",
-    ),
-    "indoor-base": ModelPreset(
-        key="indoor-base",
-        model_id="depth-anything/Depth-Anything-V2-Metric-Indoor-Base-hf",
-        is_metric=True,
-        description="Profundidad métrica en interiores (metros, alta precisión - Base)",
-    ),
-    "outdoor": ModelPreset(
-        key="outdoor",
-        model_id="depth-anything/Depth-Anything-V2-Metric-Outdoor-Small-hf",
-        is_metric=True,
-        description="Profundidad métrica en exteriores (metros, rápido - Small)",
-    ),
-    "relative": ModelPreset(
-        key="relative",
-        model_id="depth-anything/Depth-Anything-V2-Small-hf",
-        is_metric=False,
-        description="Profundidad relativa sin calibración métrica (muy rápido)",
-    ),
-}
-
-COLORMAPS: list[tuple[str, int]] = [
-    ("TURBO", cv2.COLORMAP_TURBO),
-    ("INFERNO", cv2.COLORMAP_INFERNO),
-    ("MAGMA", cv2.COLORMAP_MAGMA),
-    ("PLASMA", cv2.COLORMAP_PLASMA),
-    ("VIRIDIS", cv2.COLORMAP_VIRIDIS),
-]
 
 
 @dataclass
@@ -136,9 +91,9 @@ class MonocularDepthEstimator:
             self.preset_key = preset_or_model
 
         if calibration_scale <= 0:
-            raise ValueError("calibration_scale debe ser mayor que 0.")
+            raise ValueError("calibration_scale must be greater than 0.")
         if not 0.0 <= temporal_alpha <= 1.0:
-            raise ValueError("temporal_alpha debe estar entre 0.0 y 1.0.")
+            raise ValueError("temporal_alpha must be between 0.0 and 1.0.")
 
         self.profile: HardwareProfile = configure_runtime(
             preferred_device=device,
@@ -190,7 +145,7 @@ class MonocularDepthEstimator:
     @calibration_scale.setter
     def calibration_scale(self, value: float) -> None:
         if value <= 0:
-            raise ValueError("calibration_scale debe ser mayor que 0.")
+            raise ValueError("calibration_scale must be greater than 0.")
         self.calibrator.scale = float(value)
 
     @property
@@ -262,7 +217,7 @@ class MonocularDepthEstimator:
     def predict(self, frame_bgr: np.ndarray) -> DepthResult:
         """Estimate a full-resolution depth map from a BGR OpenCV frame."""
         if frame_bgr is None or frame_bgr.size == 0:
-            raise ValueError("El frame de entrada está vacío.")
+            raise ValueError("Input frame is empty.")
 
         start = time.perf_counter()
         frame_h, frame_w = frame_bgr.shape[:2]
@@ -406,7 +361,7 @@ def run_benchmark(
     )
     frame = np.random.randint(0, 255, (480, 640, 3), dtype=np.uint8)
     print(f"Hardware: {est.profile.summary()}")
-    print(f"Modelo:   {est.model_id}")
+    print(f"Model:    {est.model_id}")
     print("-" * 58)
     rows: list[dict[str, float | int | str]] = []
     for sz in (224, 280, 336, 392, 518):
@@ -418,7 +373,7 @@ def run_benchmark(
         synchronize_device(est.device)
         avg_ms = (time.perf_counter() - t0) / runs * 1000.0
         fps = 1000.0 / max(avg_ms, 1e-3)
-        rec = "  <-- recomendado" if sz == est.profile.recommended_inference_size else ""
+        rec = "  <-- recommended" if sz == est.profile.recommended_inference_size else ""
         print(f"  {sz:3d} px | {avg_ms:6.1f} ms/frame | {fps:5.1f} FPS{rec}")
         rows.append({"size": sz, "avg_ms": avg_ms, "fps": fps})
     return rows

@@ -1,4 +1,4 @@
-"""CLI entrypoint for the high-performance camera-only monocular depth detector."""
+"""CLI entrypoint for the real-time camera-only monocular 3D depth detector."""
 
 from __future__ import annotations
 
@@ -7,9 +7,10 @@ from pathlib import Path
 import sys
 from typing import Optional
 
-from depth_detector.camera_app import run_capture_loop, run_image_mode
-from depth_detector.estimator import MODEL_PRESETS, MonocularDepthEstimator, run_benchmark
-from depth_detector.geometry import CalibrationStore
+from depth_detector.app import run_capture_loop, run_image_mode
+from depth_detector.calibration import CalibrationStore
+from depth_detector.config import MODEL_PRESETS
+from depth_detector.estimator import MonocularDepthEstimator, run_benchmark
 from depth_detector.math_core import MetricCalibrator
 
 
@@ -21,12 +22,12 @@ def _parse_calibration_samples(spec: str) -> list[tuple[float, float]]:
             continue
         if ":" not in token:
             raise argparse.ArgumentTypeError(
-                f"Formato inválido '{token}'. Usa 'medido:real' (ej. '0.62:0.50,1.85:1.50')."
+                f"Invalid format '{token}'. Use 'measured:actual' (e.g. '0.62:0.50,1.85:1.50')."
             )
         raw_s, real_s = token.split(":", 1)
         pairs.append((float(raw_s), float(real_s)))
     if not pairs:
-        raise argparse.ArgumentTypeError("Debes proporcionar al menos un par 'medido:real'.")
+        raise argparse.ArgumentTypeError("Provide at least one 'measured:actual' pair.")
     return pairs
 
 
@@ -35,166 +36,166 @@ def _parse_inference_size(value: str) -> Optional[int]:
         return None
     parsed = int(value)
     if parsed < 140 or parsed > 1024:
-        raise argparse.ArgumentTypeError("inference-size debe estar entre 140 y 1024 (o 'auto').")
+        raise argparse.ArgumentTypeError("inference-size must be between 140 and 1024 (or 'auto').")
     return parsed
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Detector de profundidad 3D en tiempo real usando solo cámara RGB (sin LiDAR), "
-            "optimizado para CUDA, Apple Silicon MPS, Intel XPU y CPU."
+            "Real-time 3D monocular depth detector using only a standard RGB camera (no LiDAR), "
+            "optimized for CUDA, Apple Silicon MPS, Intel XPU, and CPU."
         ),
     )
     parser.add_argument(
         "--model",
         default="indoor",
         help=(
-            "Preset o ID de Hugging Face. Presets: "
+            "Model preset or Hugging Face repo ID. Presets: "
             + ", ".join(MODEL_PRESETS.keys())
-            + " (por defecto: indoor)"
+            + " (default: indoor)"
         ),
     )
     parser.add_argument(
         "--list-models",
         action="store_true",
-        help="Muestra los presets de modelos disponibles y sale.",
+        help="List available model presets and exit.",
     )
     parser.add_argument(
         "--benchmark",
         action="store_true",
-        help="Ejecuta un benchmark de velocidad en tu hardware actual y sale.",
+        help="Benchmark inference speed across resolutions on your hardware and exit.",
     )
     parser.add_argument(
         "--camera",
         type=int,
         default=0,
-        help="Índice de la cámara web (por defecto: 0).",
+        help="Webcam device index (default: 0).",
     )
     parser.add_argument(
         "--image",
         type=Path,
         default=None,
-        help="Procesar una imagen estática en lugar de la cámara en vivo.",
+        help="Run depth estimation on a static image instead of live camera.",
     )
     parser.add_argument(
         "--video",
         type=Path,
         default=None,
-        help="Procesar un archivo de video en lugar de la cámara en vivo.",
+        help="Run depth estimation on a video file instead of live camera.",
     )
     parser.add_argument(
         "--output",
         type=Path,
         default=None,
-        help="Solo con --image: guarda el resultado en esta ruta sin abrir ventana.",
+        help="With --image: save rendered result to this path headlessly.",
     )
     parser.add_argument(
         "--width",
         type=int,
         default=640,
-        help="Ancho de captura de la cámara (por defecto: 640).",
+        help="Camera capture width (default: 640).",
     )
     parser.add_argument(
         "--height",
         type=int,
         default=480,
-        help="Alto de captura de la cámara (por defecto: 480).",
+        help="Camera capture height (default: 480).",
     )
     parser.add_argument(
         "--inference-size",
         type=_parse_inference_size,
         default=None,
-        help="Resolución interna de inferencia (por defecto: auto según GPU/CPU).",
+        help="Internal inference resolution (default: auto-tuned per GPU/CPU).",
     )
     parser.add_argument(
         "--precision",
         choices=["auto", "fp16", "bf16", "fp32"],
         default="auto",
-        help="Precisión numérica (por defecto: auto -> FP16 en MPS/CUDA, FP32 en CPU).",
+        help="Numerical precision (default: auto -> FP16 on MPS/CUDA, FP32 on CPU).",
     )
     parser.add_argument(
         "--device",
         choices=["auto", "cuda", "mps", "xpu", "cpu"],
         default="auto",
-        help="Dispositivo de cómputo (por defecto: auto).",
+        help="Compute device (default: auto).",
     )
     parser.add_argument(
         "--scale",
         type=float,
         default=None,
-        help="Factor de calibración métrica 'a' en z = a*z_raw + b.",
+        help="Metric calibration scale 'a' in z = a*z_raw + b.",
     )
     parser.add_argument(
         "--shift",
         type=float,
         default=None,
-        help="Offset de calibración métrica 'b' (metros) en z = a*z_raw + b.",
+        help="Metric calibration offset 'b' (meters) in z = a*z_raw + b.",
     )
     parser.add_argument(
         "--calibrate-samples",
         type=_parse_calibration_samples,
         default=None,
-        help="Ajusta y guarda calibración Huber-IRLS a partir de pares 'medido:real' (ej. '0.62:0.50,1.85:1.50,3.10:2.50').",
+        help="Fit & save Huber-IRLS calibration from 'measured:actual' pairs (e.g. '0.62:0.50,1.85:1.50').",
     )
     parser.add_argument(
         "--fov",
         type=float,
         default=None,
-        help="Campo de visión horizontal (grados) de la cámara para mediciones 3D/radar (defecto: 65).",
+        help="Horizontal camera FOV (degrees) for 3D geometry and 2D radar (default: 65).",
     )
     parser.add_argument(
         "--smoothing",
         type=float,
         default=0.30,
-        help="Suavizado temporal adaptativo (0 desactiva, 0.30 recomendado).",
+        help="Motion-aware temporal smoothing factor (0 disables, 0.30 recommended).",
     )
     parser.add_argument(
         "--alert-distance",
         type=float,
         default=0.8,
-        help="Umbral en metros para la alerta de proximidad (tecla A).",
+        help="Proximity alert threshold in meters (toggle with A).",
     )
     parser.add_argument(
         "--ignore-bottom",
         type=float,
         default=0.05,
-        help="Fracción inferior del frame a ignorar si no se usa filtro de plano 3D.",
+        help="Bottom frame fraction to ignore when 3D plane filter is off (e.g. 0.22 for desk).",
     )
     parser.add_argument(
         "--filter-plane",
         action="store_true",
-        help="Activa al inicio el filtro de plano 3D RANSAC (ignora mesa/suelo preservando objetos encima).",
+        help="Enable 3D RANSAC support-plane filter on startup (ignores desk/floor, keeps objects on top).",
     )
     parser.add_argument(
         "--tta",
         action="store_true",
-        help="Activa Ultra-precisión TTA (ensamble con espejo horizontal, menor varianza).",
+        help="Enable horizontal-flip Test-Time Augmentation for lower variance.",
     )
     parser.add_argument(
         "--no-guided-filter",
         action="store_true",
-        help="Desactiva el filtro guiado RGB de preservación de bordes.",
+        help="Disable RGB edge-preserving Guided Filter.",
     )
     parser.add_argument(
         "--no-radar",
         action="store_true",
-        help="Oculta el radar 2D virtual al iniciar (se puede activar con T).",
+        help="Hide the 2D virtual radar on startup (toggle with T).",
     )
     parser.add_argument(
         "--sync",
         action="store_true",
-        help="Desactiva el pipeline asíncrono multi-hilo para cámara en vivo.",
+        help="Disable multi-threaded async capture/inference pipeline for live webcam.",
     )
     parser.add_argument(
         "--compile",
         action="store_true",
-        help="Intenta compilar el modelo con torch.compile (recomendado sobre todo en CUDA Linux).",
+        help="Attempt torch.compile optimization (mainly recommended on Linux CUDA).",
     )
     parser.add_argument(
         "--no-warmup",
         action="store_true",
-        help="Omite el precalentamiento inicial de kernels GPU.",
+        help="Skip initial GPU kernel warmup pass.",
     )
     return parser
 
@@ -204,9 +205,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.list_models:
-        print("Presets disponibles:")
+        print("Available presets:")
         for key, preset in MODEL_PRESETS.items():
-            kind = "métrico (m)" if preset.is_metric else "relativo"
+            kind = "metric (m)" if preset.is_metric else "relative"
             print(f"  - {key:12s} [{kind}] {preset.model_id}")
             print(f"    {preset.description}")
         return 0
@@ -220,7 +221,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.image is not None and args.video is not None:
-        parser.error("Usa --image o --video, no ambos a la vez.")
+        parser.error("Use either --image or --video, not both.")
 
     cal_store = CalibrationStore()
     camera_key = f"camera_{args.camera}" if args.image is None and args.video is None else None
@@ -233,9 +234,9 @@ def main(argv: list[str] | None = None) -> int:
         target_key = camera_key or f"camera_{args.camera}"
         cal_store.save(target_key, calibrator.scale, hfov, calibrator=calibrator)
         print(
-            f"Calibración '{calibrator.mode}' ajustada para {target_key}: "
+            f"Fitted '{calibrator.mode}' calibration for {target_key}: "
             f"scale={calibrator.scale:.4f}, shift={calibrator.shift:+.4f}m, "
-            f"RMSE={calibrator.rmse_m * 100.0:.2f} cm, R²={calibrator.r2:.4f}"
+            f"RMSE={calibrator.rmse_m * 100.0:.2f} cm, R2={calibrator.r2:.4f}"
         )
         if args.image is None and args.video is None:
             return 0
@@ -251,7 +252,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.shift is not None:
         calibrator.shift = args.shift
 
-    print(f"Cargando modelo '{args.model}' (solo cámara RGB, sin LiDAR)...")
+    print(f"Loading model '{args.model}' (RGB camera only, no LiDAR)...")
     estimator = MonocularDepthEstimator(
         preset_or_model=args.model,
         device=args.device,
@@ -266,13 +267,13 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Hardware: {estimator.profile.summary()}")
     if loaded is not None and args.scale is None and args.shift is None and args.calibrate_samples is None:
         print(
-            f"Calibración cargada para {camera_key}: mode={calibrator.mode}, "
-            f"scale=x{calibrator.scale:.3f}, shift={calibrator.shift:+.3f}m, FOV={hfov:.1f}°"
+            f"Loaded calibration for {camera_key}: mode={calibrator.mode}, "
+            f"scale=x{calibrator.scale:.3f}, shift={calibrator.shift:+.3f}m, FOV={hfov:.1f} deg"
         )
 
     if not args.no_warmup:
         warmup_ms = estimator.warmup((args.height, args.width))
-        print(f"Warmup completado ({warmup_ms:.0f} ms) | Resolución IA: {estimator.inference_size} px")
+        print(f"Warmup complete ({warmup_ms:.0f} ms) | AI resolution: {estimator.inference_size} px")
 
     if args.image is not None:
         run_image_mode(
