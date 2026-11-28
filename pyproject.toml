@@ -3,9 +3,9 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "depth-detector"
+name = "camdepth"
 version = "1.0.0"
-description = "Real-time monocular 3D depth estimation using only a standard RGB camera (no LiDAR)"
+description = "CamDepth: Real-time monocular 3D depth estimation using only a standard RGB camera (no LiDAR)"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { file = "LICENSE" }

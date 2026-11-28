@@ -43,8 +43,8 @@ def _parse_inference_size(value: str) -> Optional[int]:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Real-time 3D monocular depth detector using only a standard RGB camera (no LiDAR), "
-            "optimized for CUDA, Apple Silicon MPS, Intel XPU, and CPU."
+            "CamDepth: Real-time 3D monocular depth detector using only a standard RGB camera "
+            "(no LiDAR), optimized for CUDA, Apple Silicon MPS, Intel XPU, and CPU."
         ),
     )
     parser.add_argument(

@@ -1,4 +1,4 @@
-# Monocular 3D Depth Detector (Camera-Only, No LiDAR)
+# CamDepth — Monocular 3D Depth Detector (No LiDAR)
 
 High-performance real-time 3D monocular depth estimation using **only a standard RGB camera** (webcam, image, or video) — no LiDAR or stereo sensor required.
 

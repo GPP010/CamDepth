@@ -260,7 +260,7 @@ def run_image_mode(
         print(f"Saved output to: {output_path}")
         return
 
-    window_name = "Depth Detector (RGB Camera)"
+    window_name = "CamDepth (RGB Camera)"
     cv2.namedWindow(window_name, cv2.WINDOW_AUTOSIZE)
     frame_h, frame_w = frame_bgr.shape[:2]
     _attach_mouse_handler(window_name, state, [(frame_w, frame_h)])
@@ -335,7 +335,7 @@ def run_capture_loop(
             "for your terminal or IDE."
         )
 
-    window_name = "Depth Detector (RGB Camera)"
+    window_name = "CamDepth (RGB Camera)"
     cv2.namedWindow(window_name, cv2.WINDOW_AUTOSIZE)
 
     state = ViewerState(
