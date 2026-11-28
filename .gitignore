@@ -1,0 +1,27 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python caches & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Project runtime artifacts & local camera calibration
+captures/
+.depth_calibration.json
+
+# Environment & OS / IDE files
+.env
+.env.*
+.DS_Store
+.vscode/
+.idea/
