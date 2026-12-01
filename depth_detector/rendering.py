@@ -8,6 +8,7 @@ from typing import Optional
 import cv2
 import numpy as np
 
+from depth_detector.auto_scale import FaceMetricObservation
 from depth_detector.config import (
     COLORMAPS,
     HUD_HEIGHT,
@@ -16,9 +17,11 @@ from depth_detector.config import (
     VIEW_MODES,
 )
 from depth_detector.effects import (
+    render_confidence_overlay,
     render_depth_bokeh,
     render_iso_contours,
     render_lidar_radar,
+    render_surface_normals,
 )
 from depth_detector.estimator import (
     DepthResult,
@@ -52,6 +55,7 @@ class ViewerState:
     hover_pos: Optional[tuple[int, int]] = None
     status_message: str = ""
     status_until: float = 0.0
+    ui_version: int = 0
     range_tracker: DynamicRangeTracker = field(default_factory=DynamicRangeTracker)
     nearest_tracker: NearestObjectTracker = field(default_factory=NearestObjectTracker)
     _last_depth_token: Optional[tuple[int, float, bool]] = None
@@ -160,6 +164,7 @@ def _draw_ruler_segments(
     depth_map: np.ndarray,
     is_metric: bool,
     hfov_deg: float,
+    confidence_map: Optional[np.ndarray] = None,
 ) -> None:
     if len(pins) < 2:
         return
@@ -170,8 +175,12 @@ def _draw_ruler_segments(
         p2_xy = pins[i + 1]
         cv2.line(panel, p1_xy, p2_xy, (90, 255, 190), 2, cv2.LINE_AA)
         if is_metric:
-            s1 = sample_region_with_uncertainty(depth_map, p1_xy[0], p1_xy[1])
-            s2 = sample_region_with_uncertainty(depth_map, p2_xy[0], p2_xy[1])
+            s1 = sample_region_with_uncertainty(
+                depth_map, p1_xy[0], p1_xy[1], confidence_map=confidence_map
+            )
+            s2 = sample_region_with_uncertainty(
+                depth_map, p2_xy[0], p2_xy[1], confidence_map=confidence_map
+            )
             dist, sigma_d = distance_3d_with_uncertainty(
                 p1_xy[0], p1_xy[1], s1, p2_xy[0], p2_xy[1], s2, intr
             )
@@ -224,6 +233,24 @@ def _draw_nearest_target(
 
     label = f"NEAREST: {format_depth_label(nearest.distance, is_metric)}"
     _draw_pill_label(panel, x0, max(26, y0 - 8), label, fg=color, font_scale=0.50)
+
+    # Subtle secondary obstacle markers for multi-object awareness.
+    for sec in nearest.secondary_obstacles:
+        sx, sy, sw, sh = sec.bbox
+        sx0 = max(0, sx)
+        sy0 = max(0, sy)
+        sx1 = min(w - 1, sx + sw)
+        sy1 = min(h - 1, sy + sh)
+        if sx1 > sx0 + 6 and sy1 > sy0 + 6:
+            cv2.rectangle(panel, (sx0, sy0), (sx1, sy1), (220, 185, 80), 1, cv2.LINE_AA)
+            _draw_pill_label(
+                panel,
+                sx0,
+                max(22, sy0 - 5),
+                format_depth_label(sec.distance, is_metric),
+                fg=(230, 200, 100),
+                font_scale=0.38,
+            )
 
     if ignore_bottom_ratio > 0.10:
         cut_y = int(round(h * (1.0 - ignore_bottom_ratio)))
@@ -341,6 +368,10 @@ def _overlay_nearest_card(
         elif nearest.approach_speed_mps < -0.10:
             motion = f"Receding {abs(nearest.approach_speed_mps):.2f} m/s"
             m_color = (255, 210, 90)
+        elif abs(nearest.lateral_speed_mps) > 0.18:
+            side = "right" if nearest.lateral_speed_mps > 0 else "left"
+            motion = f"Crossing {side} {abs(nearest.lateral_speed_mps):.2f} m/s"
+            m_color = (110, 225, 255)
         else:
             motion = "Motion: Steady"
             m_color = (150, 160, 165)
@@ -431,23 +462,46 @@ def _overlay_radar(canvas: np.ndarray, radar: np.ndarray) -> None:
     canvas[y0:y1, x0:x1] = blended
 
 
+def _draw_biometric_anchor(
+    panel: np.ndarray,
+    face_obs: FaceMetricObservation,
+) -> None:
+    """Draw a subtle cyan IPD biometric scale-lock indicator on the RGB panel."""
+    rx, ry = int(round(face_obs.right_eye[0])), int(round(face_obs.right_eye[1]))
+    lx, ly = int(round(face_obs.left_eye[0])), int(round(face_obs.left_eye[1]))
+    color = (240, 225, 60)
+    cv2.line(panel, (rx, ry), (lx, ly), color, 1, cv2.LINE_AA)
+    cv2.circle(panel, (rx, ry), 3, color, 1, cv2.LINE_AA)
+    cv2.circle(panel, (lx, ly), 3, color, 1, cv2.LINE_AA)
+    mid_x = (rx + lx) // 2
+    tag_y = max(20, min(ry, ly) - 16)
+    _draw_pill_label(
+        panel,
+        mid_x - 36,
+        tag_y,
+        f"IPD {format_depth_label(face_obs.biometric_z_m, True)}",
+        fg=color,
+        font_scale=0.38,
+    )
+
+
 def _overlay_help(canvas: np.ndarray) -> None:
     lines = [
         "KEYBOARD SHORTCUTS (H to close)",
         "Left click    : Place pin (2+ pins = 3D ruler with +/-cm)",
         "Right click/C : Clear all pins",
-        "1..5          : Split / Depth / Overlay / Contours / 3D Bokeh",
+        "1..7          : Split / Depth / Overlay / Contours / Bokeh / Normals / Conf",
         "T / N / D / A : 2D Radar / Nearest object / 3D Ruler / Alert",
-        "G             : 3D RANSAC support-plane filter (desk/floor)",
-        "F / U         : RGB Guided Filter (edges) / Horizontal-flip TTA",
+        "G / F / U     : 3D RANSAC plane / RGB Guided Filter / Flip TTA",
+        "X / B / L     : Biometric Auto-Cal / Scale lock / Adaptive auto-res",
         "+ / -         : Increase or decrease AI inference resolution",
         "M             : Cycle colormap",
         "[ ] / , . / K : Adjust scale / offset / Save calibration (R reset)",
         "Space         : Pause / resume",
-        "S / V         : Save PNG+NPY snapshot / Record MP4 video",
+        "S / P / V     : Snapshot PNG+NPY / Export 3D PLY cloud / Record MP4",
         "Q / Esc       : Quit",
     ]
-    box_w = min(610, canvas.shape[1] - 24)
+    box_w = min(630, canvas.shape[1] - 24)
     box_h = 23 * len(lines) + 22
     x0 = max(12, (canvas.shape[1] - box_w) // 2)
     y0 = max(12, (canvas.shape[0] - box_h) // 2)
@@ -485,9 +539,13 @@ def render_composite_frame(
     calibration_shift: float = 0.0,
     guided_filter: bool = True,
     use_tta: bool = False,
+    scale_stabilize: bool = True,
+    auto_resolution: bool = False,
+    auto_scale: bool = False,
 ) -> np.ndarray:
     """Compose RGB, colorized depth, 3D overlays, virtual LiDAR radar, legend, and HUD."""
     frame_h, frame_w = frame_bgr.shape[:2]
+    mode = state.view_mode
     depth_bgr, v_min, v_max = colorize_depth(
         result.depth_map,
         is_metric=result.is_metric,
@@ -496,12 +554,14 @@ def render_composite_frame(
     )
 
     cx, cy = frame_w // 2, frame_h // 2
-    center_sample = sample_region_with_uncertainty(result.depth_map, cx, cy)
+    center_sample = sample_region_with_uncertainty(
+        result.depth_map, cx, cy, confidence_map=result.confidence_map
+    )
     center_val = center_sample.value
     center_label = format_depth_with_sigma(center_val, center_sample.sigma, result.is_metric)
 
     nearest: Optional[NearestObstacle] = None
-    if state.show_nearest or state.show_alert:
+    if state.show_nearest or state.show_alert or state.show_radar:
         depth_token = (
             id(result.depth_map),
             state.ignore_bottom_ratio,
@@ -515,11 +575,11 @@ def render_composite_frame(
                 hfov_deg=state.hfov_deg,
                 ignore_bottom_ratio=state.ignore_bottom_ratio,
                 exclude_support_plane=state.exclude_support_plane,
+                confidence_map=result.confidence_map,
             )
             state._last_depth_token = depth_token
         nearest = state._cached_nearest
 
-    mode = state.view_mode
     if mode == "split":
         panels = [frame_bgr.copy(), depth_bgr.copy()]
     elif mode == "depth":
@@ -528,6 +588,17 @@ def render_composite_frame(
         panels = [cv2.addWeighted(frame_bgr, 0.45, depth_bgr, 0.55, 0)]
     elif mode == "contours":
         panels = [render_iso_contours(frame_bgr, result.depth_map, result.is_metric, step_m=0.5)]
+    elif mode == "normals":
+        panels = [render_surface_normals(result.depth_map, hfov_deg=state.hfov_deg)]
+    elif mode == "confidence":
+        panels = [
+            render_confidence_overlay(
+                frame_bgr,
+                result.depth_map,
+                is_metric=result.is_metric,
+                confidence_map=result.confidence_map,
+            )
+        ]
     else:
         panels = [
             render_depth_bokeh(
@@ -537,6 +608,9 @@ def render_composite_frame(
                 is_metric=result.is_metric,
             )
         ]
+
+    if result.face_observation is not None and result.auto_scale_locked and panels:
+        _draw_biometric_anchor(panels[0], result.face_observation)
 
     for panel in panels:
         _draw_crosshair(panel, cx, cy, center_label)
@@ -555,9 +629,12 @@ def render_composite_frame(
                 result.depth_map,
                 result.is_metric,
                 state.hfov_deg,
+                confidence_map=result.confidence_map,
             )
         for idx, (px, py) in enumerate(state.pins, start=1):
-            pin_sample = sample_region_with_uncertainty(result.depth_map, px, py)
+            pin_sample = sample_region_with_uncertainty(
+                result.depth_map, px, py, confidence_map=result.confidence_map
+            )
             _draw_pin(
                 panel,
                 px,
@@ -567,7 +644,9 @@ def render_composite_frame(
 
         if state.hover_pos is not None:
             hx, hy = state.hover_pos
-            hover_val = sample_region_depth(result.depth_map, hx, hy)
+            hover_val = sample_region_depth(
+                result.depth_map, hx, hy, confidence_map=result.confidence_map
+            )
             _draw_pin(
                 panel,
                 hx,
@@ -606,11 +685,14 @@ def render_composite_frame(
 
     if state.show_radar:
         radar_size = min(190, max(130, frame_h // 2))
+        plane = state.nearest_tracker.last_plane
         radar = render_lidar_radar(
             result.depth_map,
             is_metric=result.is_metric,
             hfov_deg=state.hfov_deg,
             size=radar_size,
+            plane_mask=plane.inlier_mask if (plane is not None and state.exclude_support_plane) else None,
+            nearest=nearest,
         )
         _overlay_radar(body, radar)
 
@@ -669,6 +751,14 @@ def render_composite_frame(
         flags.append("TTA")
     if state.exclude_support_plane:
         flags.append("RANSAC")
+    if scale_stabilize:
+        flags.append("LOCK")
+    if auto_resolution:
+        flags.append("AUTO")
+    if result.auto_scale_locked:
+        flags.append("AUTOCAL")
+    elif auto_scale and result.is_metric:
+        flags.append("CAL...")
     flag_str = f" [{','.join(flags)}]" if flags else ""
 
     status_parts = [
@@ -700,10 +790,10 @@ def render_composite_frame(
     )
     cv2.putText(
         hud,
-        "Click: measure/3D ruler | 1-5: views | G: 3D plane | F: edges | U: TTA | +/-: res | [] ,. K: cal | H: help | Q: quit",
+        "Click: measure/3D ruler | 1-7: views | X: auto-cal | G: 3D plane | F: edges | B: lock | L: auto-res | P: 3D PLY | H: help | Q: quit",
         (12, 40),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.38,
+        0.37,
         (160, 170, 175),
         1,
         cv2.LINE_AA,

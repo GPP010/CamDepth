@@ -10,9 +10,11 @@ import pytest
 
 from depth_detector.calibration import CalibrationStore
 from depth_detector.effects import (
+    render_confidence_overlay,
     render_depth_bokeh,
     render_iso_contours,
     render_lidar_radar,
+    render_surface_normals,
 )
 from depth_detector.estimator import DepthResult
 from depth_detector.pipeline import AsyncDepthWorker, LatestFrameGrabber
@@ -100,6 +102,31 @@ def test_radar_contours_and_bokeh_render_valid_images() -> None:
     bokeh = render_depth_bokeh(frame, depth, focus_depth=1.5, is_metric=True)
     assert bokeh.shape == frame.shape
     assert bokeh.dtype == np.uint8
+
+    normals_img = render_surface_normals(depth, hfov_deg=65.0)
+    assert normals_img.shape == frame.shape
+    assert normals_img.dtype == np.uint8
+
+    conf_img = render_confidence_overlay(frame, depth, is_metric=True)
+    assert conf_img.shape == frame.shape
+    assert conf_img.dtype == np.uint8
+
+
+def test_multi_object_detection_and_radar_with_plane_mask() -> None:
+    depth = np.full((240, 320), 4.0, dtype=np.float32)
+    # Two distinct foreground obstacles at similar depth on left and right.
+    depth[70:150, 40:100] = 0.90
+    depth[70:150, 210:275] = 0.98
+
+    nearest = find_nearest_point(depth, is_metric=True, hfov_deg=65.0)
+    assert nearest.depth_z == pytest.approx(0.90, abs=0.06)
+    assert len(nearest.secondary_obstacles) >= 1
+    assert nearest.secondary_obstacles[0].depth_z == pytest.approx(0.98, abs=0.06)
+
+    plane_mask = np.zeros((72, 96), dtype=bool)
+    plane_mask[50:, :] = True
+    radar = render_lidar_radar(depth, is_metric=True, size=180, plane_mask=plane_mask, nearest=nearest)
+    assert radar.shape == (180, 180, 3)
 
 
 def test_calibration_store_roundtrip(tmp_path: Path) -> None:

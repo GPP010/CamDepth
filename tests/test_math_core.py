@@ -12,10 +12,16 @@ from depth_detector.estimator import MonocularDepthEstimator
 from depth_detector.math_core import (
     CameraIntrinsics,
     ConstantVelocityKalman1D,
+    ConstantVelocityKalman3D,
     DepthSample,
     MetricCalibrator,
+    Point3D,
+    colorize_surface_normals,
+    compute_depth_confidence,
+    compute_surface_normals,
     detect_support_plane_ransac,
     distance_3d_with_uncertainty,
+    export_point_cloud_ply,
     fast_guided_filter,
     robust_sample_depth,
 )
@@ -173,3 +179,89 @@ def test_estimator_guided_filter_and_tta_smoke() -> None:
     assert res.depth_map.shape == (240, 320)
     assert np.isfinite(res.depth_map).all()
     assert res.min_value >= 0.02
+    assert res.confidence_map is not None
+    assert res.confidence_map.shape == (240, 320)
+
+
+def test_surface_normals_exact_on_wall_and_horizontal_desk() -> None:
+    h, w = 80, 100
+    intr = CameraIntrinsics.from_hfov(w, h, hfov_deg=65.0)
+
+    # 1. Flat vertical wall at Z = 2.0 m -> normal must be (0, 0, -1).
+    wall_depth = np.full((h, w), 2.0, dtype=np.float32)
+    wall_normals = compute_surface_normals(wall_depth, intr, smooth_ksize=1)
+    center_n = wall_normals[h // 2, w // 2]
+    assert center_n[0] == pytest.approx(0.0, abs=1e-4)
+    assert center_n[1] == pytest.approx(0.0, abs=1e-4)
+    assert center_n[2] == pytest.approx(-1.0, abs=1e-4)
+
+    # 2. Horizontal desk at Y = +0.40 m -> normal must point upward (0, -1, 0) in +Y-down coords.
+    vs = (np.arange(h, dtype=np.float32) - intr.cy) / intr.fy
+    desk_depth = np.full((h, w), 2.0, dtype=np.float32)
+    for r in range(h):
+        if vs[r] > 0.15:
+            desk_depth[r, :] = 0.40 / vs[r]
+    desk_normals = compute_surface_normals(desk_depth, intr, smooth_ksize=1)
+    dn = desk_normals[int(h * 0.8), w // 2]
+    assert abs(float(dn[1])) > 0.98
+    assert float(dn[1]) < -0.98
+
+    vis = colorize_surface_normals(desk_normals)
+    assert vis.shape == (h, w, 3) and vis.dtype == np.uint8
+
+
+def test_depth_confidence_penalizes_glare_and_flying_pixel_edges() -> None:
+    h, w = 120, 160
+    rng = np.random.default_rng(11)
+    frame = rng.integers(90, 150, size=(h, w, 3), dtype=np.uint8)
+    depth = np.full((h, w), 1.5, dtype=np.float32)
+
+    # Add overexposed glare patch (left) and sharp foreground/background discontinuity (right).
+    frame[20:50, 20:50] = 255
+    depth[:, 110:] = 4.0
+
+    conf = compute_depth_confidence(frame, depth, is_metric=True)
+    assert conf.shape == (h, w)
+    assert float(np.min(conf)) >= 0.0 and float(np.max(conf)) <= 1.0
+    # Textured clean interior must have higher confidence than glare and the discontinuity edge.
+    clean_c = float(np.mean(conf[70:100, 30:70]))
+    glare_c = float(np.mean(conf[25:45, 25:45]))
+    edge_c = float(np.mean(conf[30:90, 108:112]))
+    assert clean_c > glare_c + 0.25
+    assert clean_c > edge_c + 0.20
+
+
+def test_kalman_3d_tracks_velocity_and_gates_spike() -> None:
+    kf = ConstantVelocityKalman3D(process_accel_std=1.5, base_meas_std=0.02, gate_sigma=4.0)
+    pt_est = Point3D(0.0, 0.0, 2.0)
+    vel = (0.0, 0.0, 0.0)
+    for step in range(25):
+        t = step * 0.05
+        p_true = Point3D(x=-0.4 + 0.6 * t, y=0.1, z=2.5 - 0.5 * t)
+        meas = Point3D(p_true.x, p_true.y, p_true.z + 2.0) if step == 14 else p_true
+        pt_est, vel, sigma_z = kf.update(meas, now=t, z_meas_std=0.02)
+        assert sigma_z > 0.0
+
+    t_end = 24 * 0.05
+    assert pt_est.x == pytest.approx(-0.4 + 0.6 * t_end, abs=0.08)
+    assert pt_est.z == pytest.approx(2.5 - 0.5 * t_end, abs=0.08)
+    assert vel[0] == pytest.approx(0.6, abs=0.18)
+    assert vel[2] == pytest.approx(-0.5, abs=0.18)
+
+
+def test_export_point_cloud_ply_filters_low_confidence(tmp_path) -> None:
+    h, w = 40, 50
+    frame = np.full((h, w, 3), (30, 120, 220), dtype=np.uint8)
+    depth = np.full((h, w), 1.5, dtype=np.float32)
+    conf = np.full((h, w), 0.9, dtype=np.float32)
+    conf[:10, :] = 0.1  # low-confidence flying pixels to exclude
+
+    intr = CameraIntrinsics.from_hfov(w, h, hfov_deg=65.0)
+    out_ply = tmp_path / "scene.ply"
+    n_verts = export_point_cloud_ply(
+        out_ply, frame, depth, intr, confidence_map=conf, min_confidence=0.5, stride=1
+    )
+    assert n_verts == (h - 10) * w
+    raw = out_ply.read_bytes()
+    assert raw.startswith(b"ply\nformat binary_little_endian 1.0\n")
+    assert f"element vertex {n_verts}\n".encode("ascii") in raw

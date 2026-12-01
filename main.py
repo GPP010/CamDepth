@@ -88,7 +88,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--output",
         type=Path,
         default=None,
-        help="With --image: save rendered result to this path headlessly.",
+        help="With --image or --video: save rendered result headlessly to this path.",
+    )
+    parser.add_argument(
+        "--export-ply",
+        type=Path,
+        default=None,
+        help="With --image: export a colored 3D point cloud (.ply) from monocular depth.",
     )
     parser.add_argument(
         "--width",
@@ -178,6 +184,33 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable RGB edge-preserving Guided Filter.",
     )
     parser.add_argument(
+        "--no-scale-anchor",
+        action="store_true",
+        help="Disable photometric scale-breathing stabilization in video/webcam mode.",
+    )
+    parser.add_argument(
+        "--no-auto-scale",
+        action="store_true",
+        help="Disable automatic biometric IPD metric self-calibration from frontal faces.",
+    )
+    parser.add_argument(
+        "--ipd",
+        type=float,
+        default=63.0,
+        help="Adult inter-pupillary distance in mm for biometric auto-calibration (default: 63.0).",
+    )
+    parser.add_argument(
+        "--auto-res",
+        action="store_true",
+        help="Enable adaptive resolution governor to maintain smooth target FPS on any hardware.",
+    )
+    parser.add_argument(
+        "--target-fps",
+        type=float,
+        default=24.0,
+        help="Target FPS for --auto-res governor (default: 24.0).",
+    )
+    parser.add_argument(
         "--no-radar",
         action="store_true",
         help="Hide the 2D virtual radar on startup (toggle with T).",
@@ -252,6 +285,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.shift is not None:
         calibrator.shift = args.shift
 
+    if not (40.0 <= args.ipd <= 85.0):
+        parser.error("--ipd must be between 40.0 and 85.0 mm.")
+
+    has_manual_cal = (
+        args.scale is not None
+        or args.shift is not None
+        or args.calibrate_samples is not None
+        or loaded is not None
+    )
+
     print(f"Loading model '{args.model}' (RGB camera only, no LiDAR)...")
     estimator = MonocularDepthEstimator(
         preset_or_model=args.model,
@@ -263,12 +306,23 @@ def main(argv: list[str] | None = None) -> int:
         guided_filter=not args.no_guided_filter,
         use_tta=args.tta,
         compile_model=args.compile,
+        scale_stabilize=not args.no_scale_anchor,
+        auto_resolution=args.auto_res,
+        target_fps=args.target_fps,
+        auto_scale=(not args.no_auto_scale and not has_manual_cal),
+        hfov_deg=hfov,
+        ipd_m=args.ipd / 1000.0,
     )
     print(f"Hardware: {estimator.profile.summary()}")
     if loaded is not None and args.scale is None and args.shift is None and args.calibrate_samples is None:
         print(
             f"Loaded calibration for {camera_key}: mode={calibrator.mode}, "
             f"scale=x{calibrator.scale:.3f}, shift={calibrator.shift:+.3f}m, FOV={hfov:.1f} deg"
+        )
+    elif estimator.auto_scale:
+        print(
+            f"Auto metric calibration: ON (Biometric IPD={args.ipd:.1f}mm, FOV={hfov:.1f} deg; "
+            "X toggle, K save)"
         )
 
     if not args.no_warmup:
@@ -280,6 +334,7 @@ def main(argv: list[str] | None = None) -> int:
             estimator,
             image_path=args.image,
             output_path=args.output,
+            export_ply_path=args.export_ply,
             alert_distance=args.alert_distance,
             hfov_deg=hfov,
             show_radar=not args.no_radar,
@@ -292,6 +347,7 @@ def main(argv: list[str] | None = None) -> int:
         estimator,
         camera_index=args.camera,
         video_path=args.video,
+        output_path=args.output,
         width=args.width,
         height=args.height,
         alert_distance=args.alert_distance,

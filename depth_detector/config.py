@@ -30,11 +30,23 @@ MODEL_PRESETS: dict[str, ModelPreset] = {
         is_metric=True,
         description="Indoor metric depth in meters (higher accuracy - Base)",
     ),
+    "indoor-large": ModelPreset(
+        key="indoor-large",
+        model_id="depth-anything/Depth-Anything-V2-Metric-Indoor-Large-hf",
+        is_metric=True,
+        description="Indoor metric depth in meters (maximum accuracy - Large)",
+    ),
     "outdoor": ModelPreset(
         key="outdoor",
         model_id="depth-anything/Depth-Anything-V2-Metric-Outdoor-Small-hf",
         is_metric=True,
         description="Outdoor metric depth in meters (fast - Small)",
+    ),
+    "outdoor-base": ModelPreset(
+        key="outdoor-base",
+        model_id="depth-anything/Depth-Anything-V2-Metric-Outdoor-Base-hf",
+        is_metric=True,
+        description="Outdoor metric depth in meters (higher accuracy - Base)",
     ),
     "relative": ModelPreset(
         key="relative",
@@ -52,13 +64,23 @@ COLORMAPS: list[tuple[str, int]] = [
     ("VIRIDIS", cv2.COLORMAP_VIRIDIS),
 ]
 
-VIEW_MODES: tuple[str, ...] = ("split", "depth", "overlay", "contours", "bokeh")
+VIEW_MODES: tuple[str, ...] = (
+    "split",
+    "depth",
+    "overlay",
+    "contours",
+    "bokeh",
+    "normals",
+    "confidence",
+)
 VIEW_LABELS: dict[str, str] = {
     "split": "Split",
     "depth": "Depth",
     "overlay": "Overlay",
     "contours": "Contours 0.5m",
     "bokeh": "3D Bokeh",
+    "normals": "3D Normals",
+    "confidence": "Confidence",
 }
 
 LEGEND_WIDTH = 72

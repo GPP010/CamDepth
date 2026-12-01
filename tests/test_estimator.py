@@ -10,12 +10,14 @@ import torch
 from depth_detector.app import map_display_to_image
 from depth_detector.config import HUD_HEIGHT, LEGEND_WIDTH
 from depth_detector.estimator import (
+    AdaptiveResolutionController,
     DepthResult,
     DynamicRangeTracker,
     MonocularDepthEstimator,
     adaptive_temporal_smooth,
     colorize_depth,
     sample_region_depth,
+    smart_temporal_smooth,
 )
 from depth_detector.rendering import ViewerState, render_composite_frame
 from depth_detector.runtime import configure_runtime
@@ -114,13 +116,49 @@ def test_render_composite_frame_all_view_modes() -> None:
     )
     assert canvas.shape == (240 + HUD_HEIGHT, 320 * 2 + LEGEND_WIDTH, 3)
 
-    for mode_idx in (1, 2, 3, 4):
+    for mode_idx in (1, 2, 3, 4, 5, 6):
         state.view_mode_idx = mode_idx
-        state.show_help = mode_idx == 4
+        state.show_help = mode_idx == 6
         c = render_composite_frame(
             frame, result, state, fps=35.0, device_badge="MPS FP16", calibration_scale=1.0, now=1.0
         )
         assert c.shape == (240 + HUD_HEIGHT, 320 + LEGEND_WIDTH, 3)
+
+
+def test_smart_temporal_smooth_suppresses_scale_breathing_and_snaps_motion() -> None:
+    prev_d = np.full((64, 64), 2.0, dtype=np.float32)
+    # Simulate +8% global monocular exposure scale breathing on static background + moving object.
+    curr_d = np.full((64, 64), 2.16, dtype=np.float32)
+    curr_d[8:24, 8:24] = 0.85
+
+    prev_g = np.full((32, 32), 120, dtype=np.uint8)
+    curr_g = np.full((32, 32), 121, dtype=np.uint8)  # static background
+    curr_g[4:12, 4:12] = 220  # strong photometric change on moving object
+
+    smoothed, anchor = smart_temporal_smooth(
+        curr_d, prev_d, base_alpha=0.25, curr_gray_small=curr_g, prev_gray_small=prev_g, scale_stabilize=True
+    )
+    assert anchor < 0.97  # global scale breathing pulled back toward 2.0/2.16
+    assert smoothed[48, 48] == pytest.approx(2.01, abs=0.04)  # background stays rock steady
+    assert smoothed[16, 16] < 0.95  # moving foreground snaps immediately
+
+
+def test_adaptive_resolution_controller_steps_down_and_up() -> None:
+    gov = AdaptiveResolutionController(target_fps=25.0, min_size=224, max_size=518, cooldown_frames=5)
+    # Target budget is 40ms; slow 70ms frames should step resolution down from 392 -> 336.
+    cur_sz = 392
+    for _ in range(5):
+        res = gov.observe(70.0, current_size=cur_sz)
+        if res is not None:
+            cur_sz = res
+    assert cur_sz == 336
+
+    # Fast 15ms frames (<58% of 40ms) should step resolution back up from 336 -> 392.
+    for _ in range(5):
+        res = gov.observe(15.0, current_size=cur_sz)
+        if res is not None:
+            cur_sz = res
+    assert cur_sz == 392
 
 
 def test_estimator_rejects_invalid_params() -> None:

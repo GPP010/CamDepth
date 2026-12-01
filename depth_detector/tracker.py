@@ -12,9 +12,25 @@ import numpy as np
 from depth_detector.math_core import (
     CameraIntrinsics,
     ConstantVelocityKalman1D,
+    ConstantVelocityKalman3D,
+    Plane3D,
     Point3D,
     detect_support_plane_ransac,
 )
+
+
+@dataclass(frozen=True)
+class DetectedObject:
+    """Compact 3D summary of a foreground obstacle detected in the scene."""
+
+    x: int
+    y: int
+    distance: float
+    depth_z: float
+    bearing_deg: float
+    bbox: tuple[int, int, int, int]
+    width_m: float
+    height_m: float
 
 
 @dataclass(frozen=True)
@@ -35,6 +51,8 @@ class NearestObstacle:
     confidence: float = 1.0
     distance_sigma_m: float = 0.0
     plane_filtered: bool = False
+    velocity_3d: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    secondary_obstacles: tuple[DetectedObject, ...] = ()
 
     @property
     def direction_label(self) -> str:
@@ -43,6 +61,10 @@ class NearestObstacle:
         if self.bearing_deg > 6.0:
             return f"RIGHT {self.bearing_deg:.0f} deg"
         return "CENTER"
+
+    @property
+    def lateral_speed_mps(self) -> float:
+        return float(self.velocity_3d[0])
 
 
 def compute_focal_length_px(frame_width: int, hfov_deg: float = 65.0) -> float:
@@ -70,7 +92,7 @@ def distance_3d(p1: Point3D, p2: Point3D) -> float:
     )
 
 
-def find_nearest_point(
+def _analyze_nearest_scene(
     depth_map: np.ndarray,
     is_metric: bool,
     hfov_deg: float = 65.0,
@@ -78,28 +100,36 @@ def find_nearest_point(
     ignore_bottom_ratio: float = 0.05,
     min_area_ratio: float = 0.004,
     exclude_support_plane: bool = False,
-) -> NearestObstacle:
-    """Segment and measure the closest coherent physical object seen by the camera.
-
-    Uses median filtering, optional 3D RANSAC desk/floor plane removal, connected-component
-    foreground segmentation, front-surface percentile estimation, and exact 3D Euclidean range.
-    """
+    confidence_map: Optional[np.ndarray] = None,
+    prev_plane: Optional[Plane3D] = None,
+    max_secondary: int = 2,
+) -> tuple[NearestObstacle, Optional[Plane3D]]:
+    """Segment the closest physical obstacle (and optional secondary obstacles) + support plane."""
     h, w = depth_map.shape[:2]
     grid_w, grid_h = 96, 72
     small = cv2.resize(
         depth_map.astype(np.float32, copy=False),
         (grid_w, grid_h),
-        interpolation=cv2.INTER_AREA,
+        interpolation=cv2.INTER_LINEAR,
     )
     filtered = cv2.medianBlur(small, 3)
 
+    conf_grid: Optional[np.ndarray] = None
+    if confidence_map is not None and confidence_map.shape[:2] == (h, w):
+        conf_grid = cv2.resize(
+            confidence_map.astype(np.float32, copy=False),
+            (grid_w, grid_h),
+            interpolation=cv2.INTER_LINEAR,
+        )
+
+    detected_plane: Optional[Plane3D] = None
     plane_mask_full: Optional[np.ndarray] = None
     plane_filtered = False
     if exclude_support_plane and is_metric:
         grid_intr = CameraIntrinsics.from_hfov(grid_w, grid_h, hfov_deg)
-        plane = detect_support_plane_ransac(filtered, grid_intr)
-        if plane is not None:
-            plane_mask_full = plane.inlier_mask
+        detected_plane = detect_support_plane_ransac(filtered, grid_intr, prev_plane=prev_plane)
+        if detected_plane is not None:
+            plane_mask_full = detected_plane.inlier_mask
             plane_filtered = True
 
     mx = max(1, int(grid_w * margin_ratio))
@@ -113,6 +143,11 @@ def find_nearest_point(
 
     roi = filtered[my_top : grid_h - my_bot, mx : grid_w - mx]
     finite_mask = np.isfinite(roi)
+    if conf_grid is not None:
+        conf_roi = conf_grid[my_top : grid_h - my_bot, mx : grid_w - mx]
+        reliable = finite_mask & (conf_roi >= 0.22)
+        if int(np.sum(reliable)) >= 30:
+            finite_mask = reliable
     if plane_mask_full is not None:
         plane_roi = plane_mask_full[my_top : grid_h - my_bot, mx : grid_w - mx]
         non_plane = finite_mask & (~plane_roi)
@@ -122,19 +157,22 @@ def find_nearest_point(
             plane_filtered = False
 
     if not np.any(finite_mask):
-        return NearestObstacle(
-            x=w // 2,
-            y=h // 2,
-            distance=0.0,
-            depth_z=0.0,
-            bbox=(w // 2, h // 2, 1, 1),
-            bearing_deg=0.0,
-            area_ratio=0.0,
-            width_m=0.0,
-            height_m=0.0,
-            confidence=0.0,
-            distance_sigma_m=0.0,
-            plane_filtered=plane_filtered,
+        return (
+            NearestObstacle(
+                x=w // 2,
+                y=h // 2,
+                distance=0.0,
+                depth_z=0.0,
+                bbox=(w // 2, h // 2, 1, 1),
+                bearing_deg=0.0,
+                area_ratio=0.0,
+                width_m=0.0,
+                height_m=0.0,
+                confidence=0.0,
+                distance_sigma_m=0.0,
+                plane_filtered=plane_filtered,
+            ),
+            detected_plane,
         )
 
     if is_metric:
@@ -156,37 +194,30 @@ def find_nearest_point(
     )
 
     min_cells = max(3, int(roi.size * min_area_ratio))
-    best_label = -1
-    best_depth = float("inf") if is_metric else float("-inf")
-    best_area = 0
-    best_spread = 0.0
-
+    candidates: list[tuple[float, int, int, float]] = []
     for min_required in (min_cells, 1):
+        candidates.clear()
         for lbl in range(1, num_labels):
             area = int(stats[lbl, cv2.CC_STAT_AREA])
             if area < min_required:
                 continue
             comp_vals = roi[labels == lbl]
-            if is_metric:
-                comp_z = float(np.percentile(comp_vals, 20.0))
-                is_closer = comp_z < best_depth
-            else:
-                comp_z = float(np.percentile(comp_vals, 80.0))
-                is_closer = comp_z > best_depth
-            if is_closer:
-                best_depth = comp_z
-                best_label = lbl
-                best_area = area
-                best_spread = float(
-                    np.percentile(comp_vals, 75.0) - np.percentile(comp_vals, 25.0)
-                )
-        if best_label != -1:
+            comp_z = float(np.percentile(comp_vals, 20.0 if is_metric else 80.0))
+            comp_spread = float(
+                np.percentile(comp_vals, 75.0) - np.percentile(comp_vals, 25.0)
+            )
+            candidates.append((comp_z, lbl, area, comp_spread))
+        if candidates:
             break
+
+    candidates.sort(key=lambda item: item[0], reverse=not is_metric)
 
     scale_x = w / float(grid_w)
     scale_y = h / float(grid_h)
+    intr = CameraIntrinsics.from_hfov(w, h, hfov_deg)
 
-    if best_label != -1:
+    if candidates:
+        best_depth, best_label, best_area, best_spread = candidates[0]
         bx_g = int(stats[best_label, cv2.CC_STAT_LEFT]) + mx
         by_g = int(stats[best_label, cv2.CC_STAT_TOP]) + my_top
         bw_g = int(stats[best_label, cv2.CC_STAT_WIDTH])
@@ -196,6 +227,8 @@ def find_nearest_point(
         area_ratio = best_area / float(grid_w * grid_h)
         depth_z = best_depth
     else:
+        best_label = -1
+        best_spread = 0.0
         flat_idx = int(np.argmin(roi) if is_metric else np.argmax(roi))
         ry, rx = divmod(flat_idx, roi.shape[1])
         bx_g, by_g, bw_g, bh_g = rx + mx, ry + my_top, 2, 2
@@ -209,9 +242,42 @@ def find_nearest_point(
     by = int(np.clip(round(by_g * scale_y), 0, h - 1))
     bw = max(8, min(w - bx, int(round(bw_g * scale_x))))
     bh = max(8, min(h - by, int(round(bh_g * scale_y))))
-
-    intr = CameraIntrinsics.from_hfov(w, h, hfov_deg)
     bearing_deg = math.degrees(math.atan2(px - intr.cx, intr.fx))
+
+    # Build optional secondary distinct foreground obstacles (for multi-object radar & HUD).
+    secondary: list[DetectedObject] = []
+    if max_secondary > 0 and len(candidates) > 1:
+        for sec_z, sec_lbl, sec_area, _ in candidates[1:]:
+            if sec_area < min_cells:
+                continue
+            sbx = int(np.clip(round((int(stats[sec_lbl, cv2.CC_STAT_LEFT]) + mx) * scale_x), 0, w - 1))
+            sby = int(np.clip(round((int(stats[sec_lbl, cv2.CC_STAT_TOP]) + my_top) * scale_y), 0, h - 1))
+            sbw = max(8, min(w - sbx, int(round(int(stats[sec_lbl, cv2.CC_STAT_WIDTH]) * scale_x))))
+            sbh = max(8, min(h - sby, int(round(int(stats[sec_lbl, cv2.CC_STAT_HEIGHT]) * scale_y))))
+            spx = int(np.clip(round((float(centroids[sec_lbl][0]) + mx) * scale_x), 0, w - 1))
+            spy = int(np.clip(round((float(centroids[sec_lbl][1]) + my_top) * scale_y), 0, h - 1))
+            sbear = math.degrees(math.atan2(spx - intr.cx, intr.fx))
+            if is_metric:
+                spt3 = intr.pixel_to_3d(spx, spy, sec_z)
+                sdist = math.sqrt(spt3.x ** 2 + spt3.y ** 2 + spt3.z ** 2)
+                sw_m = sbw * sec_z / intr.fx
+                sh_m = sbh * sec_z / intr.fy
+            else:
+                sdist, sw_m, sh_m = sec_z, 0.0, 0.0
+            secondary.append(
+                DetectedObject(
+                    x=spx,
+                    y=spy,
+                    distance=sdist,
+                    depth_z=sec_z,
+                    bearing_deg=sbear,
+                    bbox=(sbx, sby, sbw, sbh),
+                    width_m=sw_m,
+                    height_m=sh_m,
+                )
+            )
+            if len(secondary) >= max_secondary:
+                break
 
     if is_metric:
         pt3d = intr.pixel_to_3d(px, py, depth_z)
@@ -222,7 +288,12 @@ def find_nearest_point(
         rel_spread = best_spread / max(depth_z, 0.25)
         area_conf = min(1.0, area_ratio / 0.015)
         consistency_conf = float(np.clip(1.0 - rel_spread * 1.5, 0.25, 1.0))
-        confidence = float(np.clip(0.55 * area_conf + 0.45 * consistency_conf, 0.1, 1.0))
+        local_conf = 1.0
+        if conf_grid is not None and best_label != -1:
+            local_conf = float(np.mean(conf_grid[my_top : grid_h - my_bot, mx : grid_w - mx][labels == best_label]))
+        confidence = float(
+            np.clip((0.50 * area_conf + 0.35 * consistency_conf + 0.15 * local_conf), 0.1, 1.0)
+        )
     else:
         range_3d = depth_z
         width_m = 0.0
@@ -230,7 +301,7 @@ def find_nearest_point(
         surface_sigma_m = 0.0
         confidence = float(np.clip(area_ratio / 0.015, 0.1, 1.0))
 
-    return NearestObstacle(
+    obstacle = NearestObstacle(
         x=px,
         y=py,
         distance=range_3d,
@@ -243,11 +314,41 @@ def find_nearest_point(
         confidence=confidence,
         distance_sigma_m=surface_sigma_m,
         plane_filtered=plane_filtered,
+        secondary_obstacles=tuple(secondary),
     )
+    return obstacle, detected_plane
+
+
+def find_nearest_point(
+    depth_map: np.ndarray,
+    is_metric: bool,
+    hfov_deg: float = 65.0,
+    margin_ratio: float = 0.05,
+    ignore_bottom_ratio: float = 0.05,
+    min_area_ratio: float = 0.004,
+    exclude_support_plane: bool = False,
+    confidence_map: Optional[np.ndarray] = None,
+) -> NearestObstacle:
+    """Segment and measure the closest coherent physical object seen by the camera.
+
+    Uses median filtering, optional normal-guided 3D RANSAC desk/floor plane removal,
+    confidence-aware connected-component segmentation, and exact 3D Euclidean range.
+    """
+    obstacle, _ = _analyze_nearest_scene(
+        depth_map,
+        is_metric=is_metric,
+        hfov_deg=hfov_deg,
+        margin_ratio=margin_ratio,
+        ignore_bottom_ratio=ignore_bottom_ratio,
+        min_area_ratio=min_area_ratio,
+        exclude_support_plane=exclude_support_plane,
+        confidence_map=confidence_map,
+    )
+    return obstacle
 
 
 class NearestObjectTracker:
-    """Kalman-filtered nearest-object tracker with zero-lag velocity, TTC, and +/-sigma."""
+    """3D Kalman-filtered nearest-object tracker with zero-lag 3D velocity, TTC, and plane memory."""
 
     def __init__(self, smoothing: float = 0.35) -> None:
         self.smoothing = float(np.clip(smoothing, 0.05, 1.0))
@@ -256,17 +357,23 @@ class NearestObjectTracker:
             base_meas_std=0.03,
             gate_sigma=3.5,
         )
-        self._kalman_z = ConstantVelocityKalman1D(
+        self._kalman_3d = ConstantVelocityKalman3D(
             process_accel_std=1.8,
             base_meas_std=0.03,
-            gate_sigma=3.5,
+            gate_sigma=4.0,
         )
         self._prev: Optional[NearestObstacle] = None
+        self._last_plane: Optional[Plane3D] = None
+
+    @property
+    def last_plane(self) -> Optional[Plane3D]:
+        return self._last_plane
 
     def reset(self) -> None:
         self._kalman_range.reset()
-        self._kalman_z.reset()
+        self._kalman_3d.reset()
         self._prev = None
+        self._last_plane = None
 
     def update(
         self,
@@ -276,26 +383,36 @@ class NearestObjectTracker:
         hfov_deg: float = 65.0,
         ignore_bottom_ratio: float = 0.05,
         exclude_support_plane: bool = False,
+        confidence_map: Optional[np.ndarray] = None,
     ) -> NearestObstacle:
-        raw = find_nearest_point(
+        raw, plane = _analyze_nearest_scene(
             depth_map,
             is_metric=is_metric,
             hfov_deg=hfov_deg,
             ignore_bottom_ratio=ignore_bottom_ratio,
             exclude_support_plane=exclude_support_plane,
+            confidence_map=confidence_map,
+            prev_plane=self._last_plane if exclude_support_plane else None,
         )
+        self._last_plane = plane if exclude_support_plane else None
 
         if is_metric:
+            h, w = depth_map.shape[:2]
+            intr = CameraIntrinsics.from_hfov(w, h, hfov_deg)
+            raw_pt3d = intr.pixel_to_3d(raw.x, raw.y, raw.depth_z)
+            meas_std = max(0.025, raw.distance_sigma_m)
+
             kf_dist, dz_dt, post_sigma = self._kalman_range.update(
                 raw.distance,
                 now=now,
-                meas_std=max(0.025, raw.distance_sigma_m),
+                meas_std=meas_std,
             )
-            kf_z, _, _ = self._kalman_z.update(
-                raw.depth_z,
+            kf_pt3d, vel_3d, _ = self._kalman_3d.update(
+                raw_pt3d,
                 now=now,
-                meas_std=max(0.025, raw.distance_sigma_m),
+                z_meas_std=meas_std,
             )
+            kf_z = max(0.05, kf_pt3d.z)
             approach_speed = -dz_dt
             if abs(approach_speed) < 0.07:
                 approach_speed = 0.0
@@ -311,6 +428,7 @@ class NearestObjectTracker:
             approach_speed = 0.0
             ttc = None
             combined_sigma = 0.0
+            vel_3d = (0.0, 0.0, 0.0)
 
         if self._prev is None:
             tracked = NearestObstacle(
@@ -328,6 +446,8 @@ class NearestObjectTracker:
                 confidence=raw.confidence,
                 distance_sigma_m=combined_sigma,
                 plane_filtered=raw.plane_filtered,
+                velocity_3d=vel_3d,
+                secondary_obstacles=raw.secondary_obstacles,
             )
             self._prev = tracked
             return tracked
@@ -368,6 +488,8 @@ class NearestObjectTracker:
             confidence=raw.confidence,
             distance_sigma_m=combined_sigma,
             plane_filtered=raw.plane_filtered,
+            velocity_3d=vel_3d,
+            secondary_obstacles=raw.secondary_obstacles,
         )
         self._prev = tracked
         return tracked
