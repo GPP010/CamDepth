@@ -478,16 +478,44 @@ class MetricCalibrator:
     scale: float = 1.0
     shift: float = 0.0
     mode: str = "affine"
+    # Manual trim applied on top of an inverse fit, where `scale`/`shift` are
+    # alpha/beta and raising them would *shorten* distances.
+    gain: float = 1.0
+    offset: float = 0.0
     samples: list[tuple[float, float]] = field(default_factory=list)
     rmse_m: float = 0.0
     r2: float = 1.0
+
+    @property
+    def user_scale(self) -> float:
+        """Manual scale: raising it always increases the reported distance."""
+        return self.gain if self.mode == "inverse" else self.scale
+
+    @user_scale.setter
+    def user_scale(self, value: float) -> None:
+        if self.mode == "inverse":
+            self.gain = float(value)
+        else:
+            self.scale = float(value)
+
+    @property
+    def user_shift(self) -> float:
+        """Manual offset in meters: raising it always increases the reported distance."""
+        return self.offset if self.mode == "inverse" else self.shift
+
+    @user_shift.setter
+    def user_shift(self, value: float) -> None:
+        if self.mode == "inverse":
+            self.offset = float(value)
+        else:
+            self.shift = float(value)
 
     def apply(self, depth_map: np.ndarray) -> np.ndarray:
         """Transform raw predicted metric depth into calibrated real-world meters."""
         d = depth_map.astype(np.float32, copy=False)
         if self.mode == "inverse":
             denom = np.maximum(self.scale + self.shift * d, 1e-4)
-            out = d / denom
+            out = d / denom * np.float32(self.gain) + np.float32(self.offset)
         else:
             out = d * np.float32(self.scale) + np.float32(self.shift)
         return np.maximum(out, 0.02).astype(np.float32, copy=False)
@@ -495,14 +523,15 @@ class MetricCalibrator:
     def apply_scalar(self, raw_depth: float) -> float:
         if self.mode == "inverse":
             denom = max(self.scale + self.shift * raw_depth, 1e-4)
-            return max(0.02, raw_depth / denom)
+            return max(0.02, raw_depth / denom * self.gain + self.offset)
         return max(0.02, raw_depth * self.scale + self.shift)
 
     def invert_scalar(self, calibrated_depth: float) -> float:
         """Recover approximate raw model depth from a calibrated value."""
         if self.mode == "inverse":
-            denom = max(1.0 - self.shift * calibrated_depth, 1e-4)
-            return max(0.02, (calibrated_depth * self.scale) / denom)
+            fitted = (calibrated_depth - self.offset) / max(self.gain, 1e-6)
+            denom = max(1.0 - self.shift * fitted, 1e-4)
+            return max(0.02, (fitted * self.scale) / denom)
         if abs(self.scale) < 1e-6:
             return calibrated_depth
         return max(0.02, (calibrated_depth - self.shift) / self.scale)
@@ -516,6 +545,8 @@ class MetricCalibrator:
 
     def fit_from_samples(self, pairs: list[tuple[float, float]]) -> None:
         """Fit optimal calibration parameters using Huber iteratively reweighted least squares."""
+        self.gain = 1.0
+        self.offset = 0.0
         valid = [(float(r), float(t)) for r, t in pairs if r > 0.01 and t > 0.01]
         if not valid:
             self.scale = 1.0
@@ -575,6 +606,8 @@ class MetricCalibrator:
         self.scale = 1.0
         self.shift = 0.0
         self.mode = "affine"
+        self.gain = 1.0
+        self.offset = 0.0
         self.samples.clear()
         self.rmse_m = 0.0
         self.r2 = 1.0
@@ -584,6 +617,8 @@ class MetricCalibrator:
             "scale": round(float(self.scale), 5),
             "shift": round(float(self.shift), 5),
             "mode": self.mode,
+            "gain": round(float(self.gain), 5),
+            "offset": round(float(self.offset), 5),
             "samples": [[round(r, 4), round(t, 4)] for r, t in self.samples],
             "rmse_m": round(float(self.rmse_m), 4),
         }
@@ -600,6 +635,8 @@ class MetricCalibrator:
             scale=float(data.get("scale", 1.0)),  # type: ignore[arg-type]
             shift=float(data.get("shift", 0.0)),  # type: ignore[arg-type]
             mode=str(data.get("mode", "affine")),
+            gain=float(data.get("gain", 1.0)),  # type: ignore[arg-type]
+            offset=float(data.get("offset", 0.0)),  # type: ignore[arg-type]
             samples=samples,
             rmse_m=float(data.get("rmse_m", 0.0)),  # type: ignore[arg-type]
         )

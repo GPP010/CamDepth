@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import sys
 from typing import Optional
 
-from depth_detector.app import run_capture_loop, run_image_mode
+from depth_detector.app import RELATIVE_PLY_ERROR, run_capture_loop, run_image_mode
 from depth_detector.calibration import CalibrationStore
 from depth_detector.config import MODEL_PRESETS
 from depth_detector.estimator import MonocularDepthEstimator, run_benchmark
@@ -38,6 +39,17 @@ def _parse_inference_size(value: str) -> Optional[int]:
     if parsed < 140 or parsed > 1024:
         raise argparse.ArgumentTypeError("inference-size must be between 140 and 1024 (or 'auto').")
     return parsed
+
+
+def _resolve_user_paths(args: argparse.Namespace) -> None:
+    """Resolve file arguments against the directory `start.sh` was launched from."""
+    base = os.environ.get("CAMDEPTH_CALLER_DIR")
+    if not base:
+        return
+    for name in ("image", "video", "output", "export_ply"):
+        path = getattr(args, name)
+        if path is not None and not path.is_absolute():
+            setattr(args, name, Path(base) / path)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -179,9 +191,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Enable horizontal-flip Test-Time Augmentation for lower variance.",
     )
     parser.add_argument(
+        "--guided-filter",
+        action="store_true",
+        help="Enable the RGB guided filter (toggle with F).",
+    )
+    # Accepted so existing commands keep working; the filter is now off by default.
+    parser.add_argument(
         "--no-guided-filter",
         action="store_true",
-        help="Disable RGB edge-preserving Guided Filter.",
+        help=argparse.SUPPRESS,
     )
     parser.add_argument(
         "--no-scale-anchor",
@@ -236,6 +254,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    _resolve_user_paths(args)
 
     if args.list_models:
         print("Available presets:")
@@ -281,9 +300,9 @@ def main(argv: list[str] | None = None) -> int:
         hfov = args.fov if args.fov is not None else 65.0
 
     if args.scale is not None:
-        calibrator.scale = args.scale
+        calibrator.user_scale = args.scale
     if args.shift is not None:
-        calibrator.shift = args.shift
+        calibrator.user_shift = args.shift
 
     if not (40.0 <= args.ipd <= 85.0):
         parser.error("--ipd must be between 40.0 and 85.0 mm.")
@@ -303,7 +322,7 @@ def main(argv: list[str] | None = None) -> int:
         inference_size=args.inference_size,
         calibrator=calibrator,
         temporal_alpha=args.smoothing,
-        guided_filter=not args.no_guided_filter,
+        guided_filter=args.guided_filter,
         use_tta=args.tta,
         compile_model=args.compile,
         scale_stabilize=not args.no_scale_anchor,
@@ -313,6 +332,8 @@ def main(argv: list[str] | None = None) -> int:
         hfov_deg=hfov,
         ipd_m=args.ipd / 1000.0,
     )
+    if args.export_ply is not None and not estimator.is_metric:
+        parser.error(RELATIVE_PLY_ERROR)
     print(f"Hardware: {estimator.profile.summary()}")
     if loaded is not None and args.scale is None and args.shift is None and args.calibrate_samples is None:
         print(

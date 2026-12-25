@@ -18,6 +18,9 @@ from depth_detector.pipeline import AsyncDepthWorker, LatestFrameGrabber
 from depth_detector.rendering import ViewerState, render_composite_frame
 
 
+RELATIVE_PLY_ERROR = "3D point cloud export needs a metric model (not 'relative')."
+
+
 def map_display_to_image(
     display_x: int,
     display_y: int,
@@ -62,6 +65,8 @@ def _save_point_cloud(
     output_dir: Path = Path("captures"),
     output_path: Optional[Path] = None,
 ) -> tuple[Path, int]:
+    if not result.is_metric:
+        raise ValueError(RELATIVE_PLY_ERROR)
     if output_path is None:
         output_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -80,18 +85,44 @@ def _save_point_cloud(
     return ply_path, n_pts
 
 
+class _TimedRecorder:
+    """Writes an MP4 that plays back in real time, however often the canvas is redrawn."""
+
+    def __init__(self, writer: cv2.VideoWriter, size: tuple[int, int], fps: float, now: float) -> None:
+        self._writer = writer
+        self._size = size  # (height, width)
+        self._fps = fps
+        self._start = now
+        self._written = 0
+
+    def write(self, canvas: np.ndarray, now: float) -> None:
+        """Repeat or skip `canvas` so the frame count matches the elapsed time."""
+        missing = int((now - self._start) * self._fps) + 1 - self._written
+        if missing <= 0:
+            return
+        if canvas.shape[:2] != self._size:
+            canvas = cv2.resize(canvas, (self._size[1], self._size[0]))
+        for _ in range(missing):
+            self._writer.write(canvas)
+        self._written += missing
+
+    def release(self) -> None:
+        self._writer.release()
+
+
 def _open_video_writer(
     canvas_shape: tuple[int, int],
+    now: float,
     fps: float = 24.0,
     output_dir: Path = Path("captures"),
-) -> tuple[cv2.VideoWriter, Path]:
+) -> tuple[_TimedRecorder, Path]:
     output_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     out_path = output_dir / f"depth_rec_{stamp}.mp4"
     h, w = canvas_shape
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-    writer = cv2.VideoWriter(str(out_path), fourcc, max(10.0, min(30.0, fps)), (w, h))
-    return writer, out_path
+    writer = cv2.VideoWriter(str(out_path), fourcc, fps, (w, h))
+    return _TimedRecorder(writer, canvas_shape, fps, now), out_path
 
 
 def _handle_key(
@@ -405,7 +436,11 @@ def run_image_mode(
         keep, action = _handle_key(
             key, state, estimator, canvas, scaled_depth, now, "image", cal_store
         )
-        if action == "export_ply":
+        if action == "export_ply" and not scaled_result.is_metric:
+            state.status_message = RELATIVE_PLY_ERROR
+            state.status_until = now + 2.8
+            state.ui_version += 1
+        elif action == "export_ply":
             ply_path, n_pts = _save_point_cloud(frame_bgr, scaled_result, hfov_deg=state.hfov_deg)
             state.status_message = f"PLY saved: {ply_path.name} ({n_pts // 1000}k pts)"
             state.status_until = now + 2.8
@@ -498,6 +533,8 @@ def run_capture_loop(
             if writer is not None:
                 writer.release()
             cap.release()
+        if frame_count == 0:
+            raise RuntimeError(f"Could not read frames from video: {video_path}")
         elapsed = max(time.perf_counter() - t0, 1e-6)
         print(
             f"Exported {frame_count} frames ({frame_count / elapsed:.1f} FPS) to: {output_path}"
@@ -515,8 +552,7 @@ def run_capture_loop(
     last_frame: Optional[np.ndarray] = None
     last_result: Optional[DepthResult] = None
     last_canvas: Optional[np.ndarray] = None
-    writer = None
-    writer_size: Optional[tuple[int, int]] = None
+    recorder: Optional[_TimedRecorder] = None
 
     async_enabled = use_async and video_path is None
     grabber: Optional[LatestFrameGrabber] = None
@@ -524,6 +560,7 @@ def run_capture_loop(
     sync_fps = 0.0
     prev_tick = time.perf_counter()
     last_render_key: Optional[tuple[int, int, bool]] = None
+    rewound = False
 
     try:
         if async_enabled:
@@ -548,11 +585,15 @@ def run_capture_loop(
                     ok, frame_bgr = cap.read()
                     if not ok:
                         if video_path is not None:
+                            if rewound or last_frame is None:
+                                raise RuntimeError(f"Could not read frames from video: {video_path}")
+                            rewound = True
                             cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
                             estimator.reset_temporal_state()
                             continue
                         raise RuntimeError("Camera signal lost.")
 
+                    rewound = False
                     last_frame = frame_bgr
                     frame_size_ref[0] = (frame_bgr.shape[1], frame_bgr.shape[0])
                     last_result = estimator.predict(frame_bgr)
@@ -589,13 +630,9 @@ def run_capture_loop(
                     last_render_key = render_key
                     cv2.imshow(window_name, last_canvas)
 
-                    if state.recording and writer is not None:
-                        ch, cw = last_canvas.shape[:2]
-                        if writer_size == (ch, cw):
-                            writer.write(last_canvas)
-                        else:
-                            assert writer_size is not None
-                            writer.write(cv2.resize(last_canvas, (writer_size[1], writer_size[0])))
+            # Outside the redraw branch: time passes even when nothing new is drawn.
+            if recorder is not None and last_canvas is not None:
+                recorder.write(last_canvas, time.perf_counter())
 
             key = cv2.waitKey(1 if not async_enabled else 8)
             keep, action = _handle_key(
@@ -610,6 +647,10 @@ def run_capture_loop(
             )
             if action == "toggle_pause" and worker is not None:
                 worker.set_paused(state.paused)
+            elif action == "export_ply" and last_result is not None and not last_result.is_metric:
+                state.status_message = RELATIVE_PLY_ERROR
+                state.status_until = now_sec + 2.8
+                state.ui_version += 1
             elif action == "export_ply" and last_frame is not None and last_result is not None:
                 ply_path, n_pts = _save_point_cloud(last_frame, last_result, hfov_deg=state.hfov_deg)
                 state.status_message = f"PLY saved: {ply_path.name} ({n_pts // 1000}k pts)"
@@ -617,15 +658,16 @@ def run_capture_loop(
                 state.ui_version += 1
             elif action == "toggle_record" and last_canvas is not None:
                 if not state.recording:
-                    writer_size = (last_canvas.shape[0], last_canvas.shape[1])
-                    writer, rec_path = _open_video_writer(writer_size, fps=max(ai_fps, 20.0))
+                    recorder, rec_path = _open_video_writer(
+                        (last_canvas.shape[0], last_canvas.shape[1]), now=time.perf_counter()
+                    )
                     state.recording = True
                     state.status_message = f"Recording: {rec_path.name}"
                     state.status_until = now_sec + 2.5
                 else:
-                    if writer is not None:
-                        writer.release()
-                        writer = None
+                    if recorder is not None:
+                        recorder.release()
+                        recorder = None
                     state.recording = False
                     state.status_message = "Recording stopped"
                     state.status_until = now_sec + 2.5
@@ -638,7 +680,7 @@ def run_capture_loop(
             worker.stop()
         if grabber is not None:
             grabber.stop()
-        if writer is not None:
-            writer.release()
+        if recorder is not None:
+            recorder.release()
         cap.release()
         cv2.destroyAllWindows()

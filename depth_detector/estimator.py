@@ -316,25 +316,25 @@ class MonocularDepthEstimator:
 
     @property
     def calibration_scale(self) -> float:
-        return self.calibrator.scale
+        return self.calibrator.user_scale
 
     @calibration_scale.setter
     def calibration_scale(self, value: float) -> None:
         if value <= 0:
             raise ValueError("calibration_scale must be greater than 0.")
         self.auto_anchor.enabled = False
-        self.calibrator.scale = float(value)
+        self.calibrator.user_scale = float(value)
         self._ema_depth = None
         self._temporal_frame_idx = 0
 
     @property
     def calibration_shift(self) -> float:
-        return self.calibrator.shift
+        return self.calibrator.user_shift
 
     @calibration_shift.setter
     def calibration_shift(self, value: float) -> None:
         self.auto_anchor.enabled = False
-        self.calibrator.shift = float(value)
+        self.calibrator.user_shift = float(value)
         self._ema_depth = None
         self._temporal_frame_idx = 0
 

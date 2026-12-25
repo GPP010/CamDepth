@@ -26,6 +26,8 @@ class CalibrationStore:
                     "scale": float(entry.get("scale", 1.0)),
                     "shift": float(entry.get("shift", 0.0)),
                     "mode": str(entry.get("mode", "affine")),
+                    "gain": float(entry.get("gain", 1.0)),
+                    "offset": float(entry.get("offset", 0.0)),
                     "samples": entry.get("samples", []),
                     "rmse_m": float(entry.get("rmse_m", 0.0)),
                     "fov": float(entry.get("fov", 65.0)),

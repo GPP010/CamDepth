@@ -588,6 +588,10 @@ def render_composite_frame(
         panels = [cv2.addWeighted(frame_bgr, 0.45, depth_bgr, 0.55, 0)]
     elif mode == "contours":
         panels = [render_iso_contours(frame_bgr, result.depth_map, result.is_metric, step_m=0.5)]
+    elif mode == "normals" and not result.is_metric:
+        notice = np.full_like(frame_bgr, 20)
+        _draw_pill_label(notice, 12, frame_h // 3, "3D normals need a metric model", fg=(240, 240, 240))
+        panels = [notice]
     elif mode == "normals":
         panels = [render_surface_normals(result.depth_map, hfov_deg=state.hfov_deg)]
     elif mode == "confidence":
