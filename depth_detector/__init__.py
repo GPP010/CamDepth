@@ -65,6 +65,7 @@ from depth_detector.runtime import (
     optimize_depth_model,
     select_device,
 )
+from depth_detector.stabilizer import MotionCompensatedStabilizer
 from depth_detector.tracker import (
     DetectedObject,
     NearestObjectTracker,
@@ -97,6 +98,7 @@ __all__ = [
     "HardwareProfile",
     "MetricCalibrator",
     "ModelPreset",
+    "MotionCompensatedStabilizer",
     "MonocularDepthEstimator",
     "NearestObjectTracker",
     "NearestObstacle",

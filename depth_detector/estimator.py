@@ -32,6 +32,7 @@ from depth_detector.runtime import (
     select_device,
     synchronize_device,
 )
+from depth_detector.stabilizer import MotionCompensatedStabilizer
 
 
 @dataclass
@@ -218,7 +219,7 @@ class MonocularDepthEstimator:
         calibration_shift: float = 0.0,
         calibrator: Optional[MetricCalibrator] = None,
         temporal_alpha: float = 0.30,
-        guided_filter: bool = True,
+        guided_filter: bool = False,
         use_tta: bool = False,
         compile_model: bool = False,
         scale_stabilize: bool = True,
@@ -277,9 +278,7 @@ class MonocularDepthEstimator:
         self.compute_confidence = bool(compute_confidence)
         self.auto_resolution = bool(auto_resolution)
         self._res_governor = AdaptiveResolutionController(target_fps=target_fps)
-        self._ema_depth: Optional[np.ndarray] = None
-        self._prev_gray_small: Optional[np.ndarray] = None
-        self._temporal_frame_idx: int = 0
+        self._stabilizer = MotionCompensatedStabilizer()
         self._pinned_rgb_cache: dict[tuple[int, int], torch.Tensor] = {}
 
         # Read normalization constants once and fuse rescale/mean/std into 1 affine op (x*a + b).
@@ -324,8 +323,7 @@ class MonocularDepthEstimator:
             raise ValueError("calibration_scale must be greater than 0.")
         self.auto_anchor.enabled = False
         self.calibrator.user_scale = float(value)
-        self._ema_depth = None
-        self._temporal_frame_idx = 0
+        self._stabilizer.reset()
 
     @property
     def calibration_shift(self) -> float:
@@ -335,14 +333,11 @@ class MonocularDepthEstimator:
     def calibration_shift(self, value: float) -> None:
         self.auto_anchor.enabled = False
         self.calibrator.user_shift = float(value)
-        self._ema_depth = None
-        self._temporal_frame_idx = 0
+        self._stabilizer.reset()
 
     def reset_temporal_state(self) -> None:
         """Clear temporal filter & photometric buffers (e.g. after switching scenes)."""
-        self._ema_depth = None
-        self._prev_gray_small = None
-        self._temporal_frame_idx = 0
+        self._stabilizer.reset()
         self._res_governor.reset()
 
     def set_inference_size(self, size: int) -> int:
@@ -383,9 +378,7 @@ class MonocularDepthEstimator:
             self.temporal_alpha = prev_alpha
             self.auto_resolution = prev_auto
             self.auto_anchor.enabled = prev_auto_scale
-            self._ema_depth = None
-            self._prev_gray_small = None
-            self._temporal_frame_idx = 0
+            self._stabilizer.reset()
         return res.inference_ms
 
     def _preprocess_fast(self, frame_bgr: np.ndarray) -> torch.Tensor:
@@ -480,34 +473,21 @@ class MonocularDepthEstimator:
                     scale_jump = abs(self.calibrator.scale - prev_scale) / max(prev_scale, 0.05)
                     shift_jump = abs(self.calibrator.shift - prev_shift)
                     if scale_jump > 0.05 or shift_jump > 0.04:
-                        self._ema_depth = None
-                        self._temporal_frame_idx = 0
+                        self._stabilizer.reset()
             depth_map = self.calibrator.apply(raw_metric_depth)
 
         anchor = 1.0
         if 0.0 < self.temporal_alpha < 1.0:
             assert gray_full is not None
-            sy = max(1, frame_h // 72)
-            sx = max(1, frame_w // 96)
-            gray_small = gray_full[::sy, ::sx]
-            # Wait 3 frames after startup/reset so webcam auto-exposure settles before scale locking.
-            allow_scale_lock = self.scale_stabilize and self._temporal_frame_idx >= 3
-            depth_map, anchor = smart_temporal_smooth(
+            depth_map, anchor = self._stabilizer.update(
+                gray_full,
                 depth_map,
-                self._ema_depth,
                 self.temporal_alpha,
-                curr_gray_small=gray_small,
-                prev_gray_small=self._prev_gray_small,
-                scale_stabilize=allow_scale_lock,
+                stabilize_scale=self.scale_stabilize and self.is_metric,
                 is_metric=self.is_metric,
             )
-            self._prev_gray_small = gray_small
-            self._ema_depth = depth_map
-            self._temporal_frame_idx += 1
         else:
-            self._ema_depth = None
-            self._prev_gray_small = None
-            self._temporal_frame_idx = 0
+            self._stabilizer.reset()
 
         conf_map = (
             compute_depth_confidence(

@@ -11,21 +11,21 @@ Powered by **Depth Anything V2 Metric**, auto-tuned across **Apple Silicon (MPS 
 - **Zero-PIL SIMD preprocessing & pinned buffer reuse** ([estimator.py](depth_detector/estimator.py)): OpenCV SIMD resize + single fused affine tensor normalization (`x * scale + bias`) + reusable pinned CUDA host staging buffers (no per-frame `cudaHostAlloc`).
 - **Multi-threaded async pipeline + zero-waste UI caching** ([pipeline.py](depth_detector/pipeline.py), [app.py](depth_detector/app.py)): `LatestFrameGrabber` drains camera buffers with zero lag, `AsyncDepthWorker` runs depth inference asynchronously, and the UI loop skips redundant redraws between AI frames.
 - **Adaptive resolution governor** (`L` or `--auto-res`): hysteresis-based FPS controller that automatically steps resolution (`224`–`518 px`) up or down to keep real-time FPS fluid on any hardware.
-- **SIMD-accelerated post-processing & kernel warmup**: He & Sun $O(N/s^2)$ subsampled Fast Guided Filter (`~0.8 ms` at 480p), analytical 2-Sobel 3D surface normals (`~1.2 ms`), half-resolution optical bokeh, `convertScaleAbs` colormap/contour pipelines, and startup kernel warmup.
+- **SIMD-accelerated post-processing & kernel warmup**: analytical 2-Sobel 3D surface normals (`~1.2 ms`), half-resolution optical bokeh, `convertScaleAbs` colormap/contour pipelines, and startup kernel warmup.
 
 ## Intelligent LiDAR-Free Precision Core ([math_core.py](depth_detector/math_core.py), [auto_scale.py](depth_detector/auto_scale.py))
 
 - **Automatic Biometric IPD Metric Self-Calibration** (`X` / `--ipd` / `--no-auto-scale`): monocular depth networks trained on architectural indoor datasets (Hypersim @ 60° FOV) systematically overestimate close webcam distances (often reporting >1 m for a face at 45 cm). CamDepth runs OpenCV's lightweight 233 KB YuNet 5-point landmark detector (~0.3 ms/frame amortized) to recover real-world eye-plane distance from adult inter-pupillary distance (IPD = 63 mm ± 3 mm) with strict frontal yaw/roll/width validation, snapping metric scale instantly on lock and upgrading to a depth-stratified Huber-IRLS affine fit `(a, b)` as you move across depths. Press `K` once locked to persist calibration for any scene.
-- **Photometric Scale-Breathing Lock** (`B` / `smart_temporal_smooth`): solves monocular exposure/scale pumping by locking global scale to the median static background ratio (tightly clamped and warmed up after camera auto-exposure settles) when $\ge 45\%$ of the frame is photometrically static, while snapping immediately on RGB + depth motion.
+- **Motion-Compensated Stabilizer** (`B` toggles its scale lock, [stabilizer.py](depth_detector/stabilizer.py)): warps the previous depth along dense optical flow before averaging, so history stays valid while the camera pans or objects move. Removes global scale breathing while keeping the real depth change implied by image expansion when you walk forward.
 - **Per-Pixel Monocular Depth Confidence Map** (`7` view mode): estimates `[0, 1]` reliability at every pixel by penalizing clipped specular glare, crushed shadows, and foreground/background depth-discontinuity halos ("flying pixels"), automatically weighting depth sampling, tracking, and 3D point cloud export.
 - **Analytical 3D Surface Normals** (`6` view mode): exact pinhole-derivative normal vectors $\mathbf{n}(u,v)$ oriented toward the camera using only 2 Sobel passes on $Z$ ($\mathbf{n} \propto (f_x Z_u, f_y Z_v, -(Z + x_n f_x Z_u + y_n f_y Z_v))$).
-- **Subsampled $O(N/s^2)$ RGB Guided Filter** (`F`, He & Sun): aligns upsampled depth discontinuities to crisp RGB object edges (~33 FPS on Apple Silicon M4 MPS, ~30 FPS on CPU at 280 px).
+- **RGB Guided Filter** (`F` or `--guided-filter`, off by default): aligns depth to image edges. Can help at low AI resolutions (`224` px); from `392` px it makes edges less accurate.
 - **3D Constant-Velocity Kalman Filter (`[X, Y, Z, vx, vy, vz]`)**: tracks the nearest object in full 3D space with zero phase lag, lateral crossing speed, **Mahalanobis innovation gating** against 1-frame glitches, quadratic projective noise scaling ($\sigma_z \propto Z^2$), and live uncertainty (`± cm`).
 - **Normal-Guided 3D RANSAC + SVD Plane Tracking** (`G` or `--filter-plane`): uses 3D surface normals (`|n_y| >= 0.55`) to pre-filter horizontal floor/desk points and warm-starts/smooths the plane temporally across frames to eliminate jitter while preserving objects resting on top.
 - **Huber-IRLS Affine & Inverse-Depth Calibration** (`--calibrate-samples`): robustly fits $z_{\text{real}} = a z_{\text{raw}} + b$ or $z_{\text{real}} = \frac{z_{\text{raw}}}{\alpha + \beta z_{\text{raw}}}$ from known distances, reporting `RMSE` (cm) and $R^2$.
 - **MAD + Confidence-Weighted Sampling & Jacobian Error Propagation**: rejects pixel outliers via $2.5\times\text{MAD}$ weighted by pixel confidence and propagates $\pm \sigma_D$ analytically on point-to-point 3D ruler segments.
 - **Horizontal-Flip Test-Time Augmentation** (`U` or `--tta`): batches `[frame, flip(frame)]` to reduce ViT spatial variance.
-- **Clean 3D Point Cloud Export** (`P` or `--export-ply`): exports binary colored `.ply` point clouds (ready for Blender, MeshLab, CloudCompare, Open3D) with automatic flying-pixel filtering.
+- **Clean 3D Point Cloud Export** (`P` or `--export-ply`): exports binary colored `.ply` point clouds (ready for Blender, MeshLab, CloudCompare, Open3D) with automatic flying-pixel filtering. Point clouds and surface normals need a metric model; they are disabled with `relative`.
 
 ## Features
 
@@ -88,7 +88,7 @@ Powered by **Depth Anything V2 Metric**, auto-tuned across **Apple Silicon (MPS 
 | `T` | Toggle 2D Virtual LiDAR Radar |
 | `N` | Toggle Nearest-Object Tracker & telemetry card |
 | `G` | Toggle normal-guided 3D RANSAC desk/floor plane filter |
-| `F` | Toggle RGB edge-preserving Guided Filter |
+| `F` | Toggle RGB Guided Filter (off by default) |
 | `U` | Toggle horizontal-flip TTA |
 | `X` | Toggle automatic biometric IPD metric self-calibration |
 | `B` | Toggle photometric scale-breathing lock |
@@ -115,6 +115,14 @@ If opening camera `0` fails on macOS, enable Camera access for your terminal or 
 .venv/bin/pytest -v
 ```
 
+## Accuracy Benchmark
+
+```bash
+.venv/bin/python -m benchmarks.synthetic_accuracy
+```
+
+Compares the raw network output, the 1.0 filters, and the current ones on synthetic scenes with exact depth. The network's errors are simulated, so confirm any tuning on real photos too: settings that win here can lose there.
+
 ## Project Structure
 
 ```text
@@ -131,7 +139,9 @@ If opening camera `0` fails on macOS, enable Camera access for your terminal or 
 │   ├── pipeline.py       # Zero-lag threaded frame grabber and async inference worker
 │   ├── rendering.py      # HUD, telemetry cards, target brackets, and composite frame renderer
 │   ├── runtime.py        # Cross-architecture hardware detection (CUDA / MPS / XPU / CPU)
+│   ├── stabilizer.py     # Motion-compensated temporal stabilizer
 │   └── tracker.py        # Nearest-object segmentation and Kalman-stabilized 3D tracker
+├── benchmarks/           # Ground-truth accuracy benchmark of the post-processing filters
 ├── tests/                # Unit, math, and integration test suites
 ├── .github/workflows/    # GitHub Actions CI
 ├── main.py               # CLI entrypoint
